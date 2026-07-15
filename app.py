@@ -833,6 +833,10 @@ logger.info("Webhook & API token routes initialized")
 from routes.note_routes import setup_note_routes
 app.include_router(setup_note_routes(task_scheduler, upload_handler=upload_handler))
 
+# Tickets (Kanban board)
+from routes.ticket_routes import setup_ticket_routes
+app.include_router(setup_ticket_routes(task_scheduler, upload_handler=upload_handler))
+
 # Email
 from routes.email_routes import setup_email_routes
 email_router = setup_email_routes()
@@ -906,6 +910,10 @@ async def serve_gallery(request: Request):
 
 @app.get("/tasks")
 async def serve_tasks(request: Request):
+    return await serve_index(request)
+
+@app.get("/board")
+async def serve_board(request: Request):
     return await serve_index(request)
 
 @app.get("/library")

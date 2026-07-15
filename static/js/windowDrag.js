@@ -61,7 +61,12 @@ export function makeWindowDraggable(modal, options = {}) {
   const fsClass = options.fsClass || null;
   const onEnterFullscreen = options.onEnterFullscreen || null;
   const onExitFullscreen = options.onExitFullscreen || null;
-  const enableFullscreen = false;
+  // Opt-in only: a caller must pass enableFullscreen:true to get the top-edge
+  // fullscreen snap. Defaulting to !!onEnterFullscreen would silently enable it
+  // for the several windows that supply an onEnterFullscreen callback purely for
+  // their own maximize button (notes, memory, email, theme, doclib) and never
+  // wanted the top-drag gesture.
+  const enableFullscreen = options.enableFullscreen === true;
   const onDragEnd = options.onDragEnd || null;
   const onDragStart = options.onDragStart || null;
   const skipSelector = options.skipSelector || 'button, input, select';
