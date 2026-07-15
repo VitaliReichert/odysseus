@@ -16,6 +16,11 @@ services:
       # land under /app/.local for the odysseus user. Persist them so a
       # container recreate does not silently remove installed serve engines.
       - ${APP_DATA_DIR:-./data}/local:/app/.local:z
+      # Ticket-AI agent workspace. The Kanban "Assign to AI" pipeline
+      # (Formulierer/Coder/Reviewer) reads and writes code in /app/workspace;
+      # bind-mounting it to the host keeps that code inspectable and editable
+      # from outside the container.
+      - ${APP_WORKSPACE_DIR:-./workspace}:/app/workspace:z
     extra_hosts:
       # Lets the container reach local services on the Docker host, including
       # Ollama at http://host.docker.internal:11434.
@@ -52,6 +57,10 @@ services:
       # watch the board. 0 = a visible tab no longer blocks it; the pipeline still
       # yields to an actual in-flight chat stream. (default in code: 45)
       - BACKGROUND_TASK_BROWSER_ACTIVE_SECONDS=${BACKGROUND_TASK_BROWSER_ACTIVE_SECONDS:-0}
+      # Default workspace for the ticket AI pipeline when the workspace field
+      # in Settings → Ticket AI Agents is left empty (matches the bind mount
+      # above, so agent-written code lands on the host under ./workspace).
+      - ODYSSEUS_TICKET_WORKSPACE=${ODYSSEUS_TICKET_WORKSPACE:-/app/workspace}
       - ODYSSEUS_SCRIPT_HOST=${ODYSSEUS_SCRIPT_HOST:-localhost}
       - ODYSSEUS_CHAT_UPLOAD_MAX_BYTES=${ODYSSEUS_CHAT_UPLOAD_MAX_BYTES:-10485760}
       - ODYSSEUS_GALLERY_UPLOAD_MAX_BYTES=${ODYSSEUS_GALLERY_UPLOAD_MAX_BYTES:-104857600}

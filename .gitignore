@@ -29,6 +29,9 @@ data/
 !services/hwfit/data/
 !services/hwfit/data/hf_models.json
 logs/
+# Ticket-AI agent workspace (docker-compose default bind mount,
+# ${APP_WORKSPACE_DIR:-./workspace}) — agent-generated code, never committed
+workspace/
 *.log
 *.db
 *.sqlite

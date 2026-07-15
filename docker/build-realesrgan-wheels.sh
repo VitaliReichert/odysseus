@@ -65,6 +65,15 @@ for setup in pathlib.Path(".").glob("*/setup.py"):
 assert patched == 3, f"expected to patch 3 setup.py files, patched {patched}"
 PY
 
+# The sdists' setup.py only need to IMPORT torch (plus cython/numpy) to build
+# their pure-python wheels. With pip's default build isolation each of the
+# three builds installs its own torch from PyPI — the CUDA 13 variant, ~8-10GB
+# of peak disk in this throwaway builder stage, which ENOSPCs small hosts.
+# Pre-install the CPU-only torch wheel once and build without isolation.
+echo ">> installing build deps (CPU-only torch instead of the ~8GB CUDA default)"
+pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch
+pip install --no-cache-dir cython numpy setuptools wheel
+
 echo ">> building wheels into ${OUT}"
-pip wheel --no-deps -w "$OUT" ./basicsr-* ./gfpgan-* ./facexlib-*
+pip wheel --no-deps --no-build-isolation -w "$OUT" ./basicsr-* ./gfpgan-* ./facexlib-*
 ls -l "$OUT"

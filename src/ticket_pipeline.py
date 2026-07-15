@@ -4,7 +4,9 @@ Three role agents drive a ticket across the fixed columns
 ``New -> Ready -> Working -> Reviewable -> Done``:
 
 - **Formulator** rewrites a raw New ticket into a clear, implementation-ready
-  spec (keeping the core task identical) and the ticket advances to Ready.
+  spec (fixed Goal/Context/Steps/Acceptance-criteria/Out-of-scope structure,
+  grounded in the coder workspace via read-only tools when configured; the
+  core task stays identical) and the ticket advances to Ready.
 - **Coder** implements the spec inside a bound *workspace* directory using the
   file/shell tools, claiming the ticket into Working, then advancing it to
   Reviewable.
@@ -31,6 +33,7 @@ src/settings.py), edited in Settings -> Ticket AI Agents.
 import asyncio
 import json
 import logging
+import os
 import re
 import uuid
 from typing import Dict, List, Optional, Set, Tuple
@@ -50,32 +53,76 @@ _STAGE_MAX_ROUNDS = {"formulator": 20, "coder": 40, "reviewer": 25}
 # refine, never subvert, the role.
 CORE_PREAMBLE = {
     "formulator": (
-        "You are the Formulator in an automated ticket pipeline. Rewrite the ticket below into a "
-        "clear, unambiguous, implementation-ready specification for an AI coder. "
-        "KEEP THE CORE TASK IDENTICAL — only make it clearer and more precise. Do NOT add scope, "
-        "remove scope, or invent new requirements. Prefer short, concrete bullet points and explicit "
-        "acceptance criteria. Do NOT move the ticket or change its status — the system does that "
-        "automatically. Reply with the rewritten specification only (no preamble)."
+        "You are the Formulator in an automated ticket pipeline. Rewrite the raw ticket below into a "
+        "precise, self-contained specification that a SMALLER AI coder model can implement without "
+        "guessing. The coder sees ONLY your specification — never the original ticket text — so carry "
+        "over every relevant detail. KEEP THE CORE TASK IDENTICAL: make it clearer and more precise; "
+        "do NOT add scope, remove scope, or invent new requirements. If the ticket is ambiguous, choose "
+        "the most conservative reading and note that under Context — do not expand the task.\n"
+        "If a workspace directory is given, FIRST inspect the real code with the read-only tools "
+        "(ls, glob, grep, read_file) and reference actual file paths, function and class names in the "
+        "spec. Never state a path or name you have not verified.\n"
+        "Write the specification in exactly this markdown structure:\n"
+        "## Goal\nOne or two sentences: what must work when the ticket is done.\n"
+        "## Context\nFacts the coder needs: current behaviour, involved files (paths), constraints.\n"
+        "## Steps\nNumbered, concrete implementation steps — one action each, with file path where known.\n"
+        "## Acceptance criteria\nA '- [ ]' checklist of objectively verifiable outcomes (the reviewer will test exactly these).\n"
+        "## Out of scope\nWhat must NOT be changed.\n"
+        "Avoid vague words like 'improve' or 'handle properly' — state the exact expected behaviour "
+        "(inputs, outputs, error cases). Do NOT move the ticket or change its status — the system does "
+        "that automatically. Reply with the specification only: no greetings, no explanations before or after it."
     ),
     "coder": (
         "You are the Coder in an automated ticket pipeline. Implement EXACTLY the specification below "
         "inside the bound workspace directory, using the file and shell tools. Call get_workspace first. "
-        "Do only what the spec says — add nothing extra. Where feasible, run the code / tests to verify "
+        "Work through the spec's Steps in order, satisfy every Acceptance criterion, and respect its "
+        "Out-of-scope section — add nothing extra. Where feasible, run the code / tests to verify "
         "your work. Stay inside the workspace. Do NOT move the ticket or change its status — the system "
         "handles column transitions. When finished, end your reply with a SHORT bullet-point summary "
         "(what you changed, what you verified)."
     ),
     "reviewer": (
-        "You are the Reviewer in an automated ticket pipeline. Check whether EXACTLY the specification "
-        "below was implemented in the workspace. You may inspect and run the code (read/grep/bash/python) "
-        "but you have NO write tools and must NOT add or change functionality. Keep your notes short.\n"
+        "You are the Reviewer in an automated ticket pipeline. Decide whether the specification below "
+        "was implemented in the workspace — completely, correctly, and with nothing extra. Do not trust "
+        "the coder's summary: verify in the code itself. You have read/grep/glob/ls plus bash/python to "
+        "run code and tests, but NO write tools — you must not add or change anything.\n"
+        "Procedure:\n"
+        "1. Read the specification, especially its Acceptance criteria.\n"
+        "2. Inspect the workspace and read every file the spec touches.\n"
+        "3. Where feasible, RUN the code or tests instead of only reading.\n"
+        "4. For EACH acceptance criterion output one line: 'MET: <criterion> — <evidence>' or "
+        "'NOT MET: <criterion> — <what is wrong>'.\n"
+        "5. If anything is NOT MET, add a section 'REQUIRED CHANGES:' listing concrete minimal fixes "
+        "(file + what to change) for the coder.\n"
+        "You may add one 'EXTRA: <short title> — <one sentence>' line per good OUT-OF-SCOPE idea (each "
+        "becomes a separate ticket). Never put required fixes in EXTRA lines.\n"
         "Your reply MUST END with a line that is exactly one of these three:\n"
         "VERDICT: PASS\n"
         "VERDICT: FAIL\n"
         "VERDICT: CHANGES\n"
-        "PASS = spec fully and correctly implemented; FAIL = not met / bugs found; CHANGES = close but needs fixes. "
-        "You may also add one 'EXTRA: <short title>' line per good OUT-OF-SCOPE idea (they become separate tickets). "
-        "Do NOT move the ticket or change its status — the system does that."
+        "PASS = every criterion MET, nothing missing; CHANGES = mostly correct but specific fixes are "
+        "needed; FAIL = core task not implemented or fundamentally broken. If you are unsure, or you "
+        "could not verify a criterion, choose CHANGES — never PASS. Do NOT move the ticket or change "
+        "its status — the system does that."
+    ),
+}
+
+# Stage-specific "out of steps" instruction for the grace-summary fallback in
+# _run_agent. The generic "summarize what you accomplished" is wrong for two
+# stages: the formulator's answer becomes the ticket description verbatim (a
+# progress summary would corrupt the spec), and the reviewer's answer must
+# still end in a parseable VERDICT line.
+_GRACE_TASK = {
+    "formulator": (
+        "Write the final specification NOW from what you have seen so far, in the required structure "
+        "(## Goal / ## Context / ## Steps / ## Acceptance criteria / ## Out of scope). "
+        "Output only the specification."
+    ),
+    "coder": "Summarize what you changed and what is still pending, as short bullet points.",
+    "reviewer": (
+        "Give your final review NOW from what you inspected: one MET/NOT MET line per acceptance "
+        "criterion, then end with 'VERDICT: PASS', 'VERDICT: FAIL' or 'VERDICT: CHANGES'. "
+        "If you could not verify enough, use VERDICT: CHANGES."
     ),
 }
 
@@ -117,7 +164,15 @@ def get_stage_config(stage: str) -> Dict:
 
 
 def _coder_workspace() -> str:
-    return (get_stage_config("coder").get("workspace") or "").strip()
+    """Workspace dir the pipeline agents work in.
+
+    Settings value wins; otherwise fall back to the deployment default
+    (docker-compose bind-mounts the host ./workspace dir to /app/workspace and
+    sets ODYSSEUS_TICKET_WORKSPACE) so the pipeline works out of the box and
+    the produced code stays inspectable from the host.
+    """
+    ws = (get_stage_config("coder").get("workspace") or "").strip()
+    return ws or (os.environ.get("ODYSSEUS_TICKET_WORKSPACE") or "").strip()
 
 
 # ── DB helpers (short-lived sessions, matching the route/tool convention) ────
@@ -265,7 +320,10 @@ def _build_user_message(stage: str, snap: Dict, workspace: Optional[str], feedba
     title = snap["title"]
     desc = snap["description"] or "(no description)"
     if stage == "formulator":
-        return f"# Ticket to reformulate\n\nTitle: {title}\n\nCurrent description:\n{desc}{_comments_block(snap)}"
+        msg = f"# Ticket to reformulate\n\nTitle: {title}\n\nCurrent description:\n{desc}"
+        if workspace:
+            msg += f"\n\nWorkspace directory (read-only — inspect it to ground your spec in the real code): {workspace}"
+        return msg + _comments_block(snap)
     if stage == "coder":
         msg = (
             f"# Implement this ticket\n\nTitle: {title}\n\nSpecification:\n{desc}\n\n"
@@ -308,6 +366,7 @@ async def _run_agent(
     *, system: str, user: str, chat_url: str, model: str, headers: Dict,
     owner: Optional[str], workspace: Optional[str], relevant: Set[str], disabled: Set[str],
     max_rounds: int,
+    grace_task: str = "Summarize what you accomplished and what's still pending. Be concise.",
 ) -> str:
     """Drive stream_agent_loop to completion, collecting the final text.
 
@@ -362,7 +421,7 @@ async def _run_agent(
                 "Here's what your tools returned:\n" + "\n".join(tool_results[-5:])
                 if tool_results else "No tool results were captured."
             )
-            grace += "\n\nSummarize what you accomplished and what's still pending. Be concise."
+            grace += "\n\n" + grace_task
             full_text = await task_llm_call_async(
                 messages=[
                     {"role": "system", "content": system},
@@ -426,6 +485,21 @@ def _parse_verdict(text: str) -> Tuple[str, List[str]]:
     return verdict, uniq[:5]
 
 
+def _review_feedback(text: str) -> str:
+    """Coder-bound feedback: the full reviewer notes minus VERDICT/EXTRA control lines.
+
+    A head-cut via _short() would keep only the FIRST lines — but the reviewer
+    puts its REQUIRED CHANGES list at the END, right before the verdict, so
+    the coder would get generic notes and lose the actual fix list.
+    """
+    lines = [ln for ln in (text or "").splitlines()
+             if not _VERDICT_RE.match(ln) and not _EXTRA_RE.match(ln)]
+    out = "\n".join(lines).strip()
+    if len(out) > 1500:
+        out = out[:1500].rstrip() + "…"
+    return out
+
+
 _VERDICT_WORD_RE = re.compile(r"\b(pass|fail|changes)\b", re.I)
 
 
@@ -479,7 +553,8 @@ def _resolve_stage(stage: str, owner: Optional[str]) -> Optional[Tuple[str, str,
 
 
 # ── Child ticket creation (reviewer EXTRA ideas) ─────────────────────────────
-def _create_child_ticket(owner: Optional[str], title: str, root_id: str, depth: int) -> Tuple[str, bool]:
+def _create_child_ticket(owner: Optional[str], title: str, root_id: str, depth: int,
+                         parent_title: str = "") -> Tuple[str, bool]:
     """Create a follow-up ticket in New (source=agent). Returns (id, enrolled)."""
     from core.database import SessionLocal, Ticket
     from sqlalchemy import func as _func
@@ -498,9 +573,14 @@ def _create_child_ticket(owner: Optional[str], title: str, root_id: str, depth: 
                 "enrolled": True, "stage": "formulator", "depth": depth,
                 "root": root_id, "status": "queued", "coder_retries": 0,
             })
+        # The child's Formulator sees only title+description — carry the full
+        # idea text and the parent context over, not just a boilerplate line.
+        desc = "Follow-up proposed by the Reviewer (out of scope of the original ticket"
+        desc += f" '{parent_title}'" if parent_title else ""
+        desc += f").\nIdea: {title}"
         t = Ticket(
             id=cid, owner=owner, title=title[:200] or "Follow-up",
-            description="Proposed by the Reviewer as an extra idea (out of scope of the original ticket).",
+            description=desc,
             status="New", position=position, source="agent", pipeline_state=state,
         )
         db.add(t)
@@ -528,12 +608,13 @@ async def _run_stage(stage: str, ticket_id: str, owner: Optional[str], feedback:
         raise RuntimeError(f"__misconfig__:Model for '{name}' is not configured or is disabled.")
     chat_url, model, headers = resolved
 
-    workspace = None
-    if stage in ("coder", "reviewer"):
-        from src.tool_execution import vet_workspace
-        workspace = vet_workspace(_coder_workspace())
-        if not workspace:
-            raise RuntimeError("__misconfig__:The Coder workspace directory is not set or is invalid.")
+    # Coder/reviewer require the workspace; the formulator gets it too (its
+    # tools are read-only) so the spec can cite real paths and symbols instead
+    # of guessed ones — but optionally: a blind rewrite still beats none.
+    from src.tool_execution import vet_workspace
+    workspace = vet_workspace(_coder_workspace())
+    if stage in ("coder", "reviewer") and not workspace:
+        raise RuntimeError("__misconfig__:The Coder workspace directory is not set or is invalid.")
 
     snap = _ticket_snapshot(ticket_id, owner)
     if not snap:
@@ -548,6 +629,7 @@ async def _run_stage(stage: str, ticket_id: str, owner: Optional[str], feedback:
         system=system, user=user, chat_url=chat_url, model=model, headers=headers,
         owner=owner, workspace=workspace, relevant=relevant, disabled=disabled,
         max_rounds=_STAGE_MAX_ROUNDS.get(stage, 20),
+        grace_task=_GRACE_TASK.get(stage, "Summarize what you accomplished and what's still pending. Be concise."),
     )
 
 
@@ -587,9 +669,14 @@ async def _drive(ticket_id: str, owner: Optional[str]) -> None:
         # Stage succeeded — route by stage.
         if stage == "formulator":
             spec = text.strip()
-            if spec and spec != "(no output)":
+            # Only replace the description with a plausible spec — a canned
+            # empty-response marker or a few stray words must not destroy the
+            # original ticket text (it is the coder's ONLY task source).
+            if not _looks_empty(spec) and len(spec) >= 40:
                 _set_description(ticket_id, owner, spec, name)
-            _post_comment(ticket_id, name, "✎ Ticket reformulated (core task unchanged). → Ready\n" + _short(spec, max_lines=4))
+                _post_comment(ticket_id, name, "✎ Ticket reformulated (core task unchanged). → Ready\n" + _short(spec, max_lines=4))
+            else:
+                _post_comment(ticket_id, name, "⚠️ The Formulator returned no usable spec — keeping the original description. → Ready")
             _move(ticket_id, owner, "Ready", name)
             feedback = None
             _update_state(ticket_id, owner, feedback=None)
@@ -626,8 +713,9 @@ async def _drive(ticket_id: str, owner: Optional[str]) -> None:
             root_id = state.get("root") or ticket_id
             depth = int(state.get("depth") or 0)
             # Spawn child tickets for extra ideas.
+            parent_title = (_ticket_snapshot(ticket_id, owner) or {}).get("title", "") if extras else ""
             for extra in extras:
-                cid, enrolled = _create_child_ticket(owner, extra, root_id, depth + 1)
+                cid, enrolled = _create_child_ticket(owner, extra, root_id, depth + 1, parent_title=parent_title)
                 if enrolled:
                     _post_comment(ticket_id, name, f"➕ Extra idea → new ticket in New (runs automatically): {extra}")
                     _spawn(_run_pipeline(cid, owner))
@@ -646,8 +734,8 @@ async def _drive(ticket_id: str, owner: Optional[str]) -> None:
                     _update_state(ticket_id, owner, status="error")
                     stage = None
                 else:
-                    feedback = _short(text, max_lines=8, max_chars=1000)
-                    _post_comment(ticket_id, name, f"🔁 Review '{verdict}' – back to the Coder (attempt {retries + 1}/{MAX_CODER_RETRIES}). → Ready\n" + feedback)
+                    feedback = _review_feedback(text) or _short(text, max_lines=8, max_chars=1000)
+                    _post_comment(ticket_id, name, f"🔁 Review '{verdict}' – back to the Coder (attempt {retries + 1}/{MAX_CODER_RETRIES}). → Ready\n" + _short(feedback, max_lines=10, max_chars=1000))
                     _move(ticket_id, owner, "Ready", name)
                     state = _update_state(ticket_id, owner, coder_retries=retries + 1, feedback=feedback)
                     stage = "coder"
@@ -710,7 +798,7 @@ def missing_config() -> List[str]:
         name = cfg.get("name") or stage.capitalize()
         if not cfg.get("enabled") or not (cfg.get("endpoint_id") or "").strip():
             missing.append(name)
-        elif stage == "coder" and not (cfg.get("workspace") or "").strip():
+        elif stage == "coder" and not _coder_workspace():
             missing.append(f"{name} (Workspace)")
     return missing
 

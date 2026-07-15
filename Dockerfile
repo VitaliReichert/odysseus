@@ -93,8 +93,9 @@ RUN pip install --no-cache-dir --no-deps /tmp/odysseus-wheels/*.whl \
 # Copy app code
 COPY . .
 
-# Create data directory (mount a volume here for persistence)
-RUN mkdir -p data logs services/cache/search
+# Create data directory (mount a volume here for persistence). `workspace` is
+# the ticket-AI agents' working dir — compose bind-mounts it from the host.
+RUN mkdir -p data logs services/cache/search workspace
 
 # Entrypoint that drops to PUID/PGID (default 1000:1000) and repairs
 # ownership on the bind-mounted /app/data and /app/logs. Without this,

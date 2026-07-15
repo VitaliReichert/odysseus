@@ -31,6 +31,8 @@ let _composerStatus = null;
 let _stylesInjected = false;
 let _aiPollTimer = null;
 let _detailSig = null;      // signature of the currently-rendered detail (skip no-op re-renders)
+let _livePollTimer = null;  // board-wide live poll (runs while the panel is open)
+let _boardSig = null;       // signature of the last-rendered board (skip no-op repaints)
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -375,6 +377,7 @@ export function openPanel() {
   _bringToFront();
   _renderLoading();
   _fetchTickets().then(() => { _renderBoard(); });
+  _scheduleLivePoll();
 }
 
 export function closePanel(direction) {
@@ -387,6 +390,7 @@ export function closePanel(direction) {
 function _forceClose() {
   _open = false;
   _detailId = null;
+  if (_livePollTimer) { clearTimeout(_livePollTimer); _livePollTimer = null; }
   document.removeEventListener('keydown', _onKeydown);
   document.getElementById('tool-board-btn')?.classList.remove('active');
   document.getElementById('rail-board')?.classList.remove('active');
@@ -491,6 +495,7 @@ function _renderLoading() {
 function _renderBoard() {
   const cols = document.getElementById('board-columns');
   if (!cols) return;
+  _boardSig = _boardSignature();
   const byStatus = {};
   STATUSES.forEach(s => { byStatus[s] = []; });
   for (const t of _tickets) {
@@ -997,6 +1002,51 @@ function _scheduleAiPoll(id) {
     if (_detailId === id && t && _isAiRunning(t)) _scheduleAiPoll(id);
   }, 4000);
 }
+
+// ---------------------------------------------------------------------------
+// Board-wide live poll — keeps the columns current while the panel is open,
+// no matter where a change comes from (drag&drop in another tab, the chat's
+// manage_tickets tool, or the AI pipeline). Same lightweight pattern as the
+// AI detail poll above: chained setTimeout + change-signature so an unchanged
+// board is never repainted (no flicker, no lost hover).
+// ---------------------------------------------------------------------------
+const LIVE_POLL_MS = 5000;
+
+// Compact signature of everything a board card displays.
+function _boardSignature() {
+  return JSON.stringify(_tickets.map(t => {
+    const ps = _pipelineState(t);
+    return [t.id, t.status, t.position || 0, t.title || '', t.priority || '',
+            t.assignee || '', String(t.description || '').slice(0, 200),
+            ps ? [ps.status || '', ps.stage || ''] : null];
+  }));
+}
+
+function _scheduleLivePoll() {
+  if (_livePollTimer) { clearTimeout(_livePollTimer); _livePollTimer = null; }
+  if (!_open) return;
+  _livePollTimer = setTimeout(_livePollTick, LIVE_POLL_MS);
+}
+
+async function _livePollTick() {
+  if (_livePollTimer) { clearTimeout(_livePollTimer); _livePollTimer = null; }
+  if (!_open || !document.getElementById(MODAL_ID)) return;
+  // Fetch only when someone could actually see the result, and never repaint
+  // mid-interaction: a drag or an open composer would be wiped by innerHTML.
+  // (An open detail dialog is fine — it lives outside #board-columns, and its
+  // own AI poll handles its content.)
+  if (!document.hidden && _isVisible() && !_dragId && !_composerStatus) {
+    await _fetchTickets();
+    if (_boardSignature() !== _boardSig) _renderBoard();
+  }
+  _scheduleLivePoll();
+}
+
+// Catch up immediately when the user returns to the tab instead of waiting
+// out the remainder of the poll interval.
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && _open) _livePollTick();
+});
 
 // Capture in-progress editing + scroll so a re-render doesn't wipe them.
 function _captureDetailState(modal) {
