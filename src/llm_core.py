@@ -432,10 +432,13 @@ def _set_cached_response(cache_key: str, response: str) -> None:
 
 # ── Anthropic native API adapter ──
 
+# Unauthenticated fallback when /v1/models can't be queried. Current-generation
+# aliases first (newest → oldest), active legacy models after.
 ANTHROPIC_MODELS = [
-    "claude-opus-4-20250514", "claude-opus-4",
-    "claude-sonnet-4-20250514", "claude-sonnet-4", "claude-sonnet-4-5-20250929", "claude-sonnet-4-5",
-    "claude-haiku-4-20250514", "claude-haiku-4", "claude-haiku-3-5-20241022", "claude-haiku-3-5",
+    "claude-fable-5",
+    "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6",
+    "claude-sonnet-5", "claude-sonnet-4-6", "claude-sonnet-4-5",
+    "claude-opus-4-5", "claude-haiku-4-5",
 ]
 
 
@@ -1207,9 +1210,14 @@ def _omit_temperature(provider: str, model: str) -> bool:
 # Sonnet/Haiku) still accept temperature in [0.0, 1.0], so the omission must be
 # version-gated rather than applied to all `claude-*` models.
 def _anthropic_rejects_temperature(model: str) -> bool:
-    """Check if a native-Anthropic model rejects the temperature field (Opus 4.7+)."""
+    """Check if a native-Anthropic model rejects the temperature field
+    (Opus 4.7+, Sonnet 5+, Fable/Mythos)."""
     if not isinstance(model, str) or not model:
         return False
+    m = model.lower()
+    # Fable 5 / Mythos 5: sampling parameters removed entirely.
+    if re.search(r"(?<![a-z])(fable|mythos)(?![a-z])", m):
+        return True
     # `(?<![a-z])` anchors "opus" to a word boundary so a substring match like
     # `oct-opus`/`octopus-4-8` can't be read as Opus (it would otherwise strip
     # temperature). Cap the minor at 1-2 digits and forbid a trailing digit so a
@@ -1217,10 +1225,25 @@ def _anthropic_rejects_temperature(model: str) -> bool:
     # minor match, kept) instead of reading the date `20250514` as a giant minor
     # that would falsely test >= 4.7. Dated 4.7+ snapshots (`claude-opus-4-7-
     # 20260201`) keep their explicit minor and are still matched.
-    match = re.search(r"(?<![a-z])opus[-_]?(\d+)[-_.](\d{1,2})(?!\d)", model.lower())
-    if not match:
+    match = re.search(r"(?<![a-z])opus[-_]?(\d+)[-_.](\d{1,2})(?!\d)", m)
+    if match and (int(match.group(1)), int(match.group(2))) >= (4, 7):
+        return True
+    # Sonnet 5+ rejects non-default sampling params too ("`temperature` is
+    # deprecated for this model", HTTP 400). Same digit-capping trick so the
+    # date in old ids like `claude-3-5-sonnet-20241022` can't match as major.
+    smatch = re.search(r"(?<![a-z])sonnet[-_]?(\d{1,2})(?!\d)", m)
+    return bool(smatch and int(smatch.group(1)) >= 5)
+
+
+def _anthropic_thinking_on_by_default(model: str) -> bool:
+    """Models that run ADAPTIVE THINKING when the `thinking` param is omitted
+    (Sonnet 5+). Opus 4.7/4.8 run thinking-off when omitted; Fable is
+    always-on and rejects an explicit disable, so it is intentionally NOT
+    matched here."""
+    if not isinstance(model, str) or not model:
         return False
-    return (int(match.group(1)), int(match.group(2))) >= (4, 7)
+    smatch = re.search(r"(?<![a-z])sonnet[-_]?(\d{1,2})(?!\d)", model.lower())
+    return bool(smatch and int(smatch.group(1)) >= 5)
 
 # Reasoning effort level sent to Mistral thinking-capable models. Mistral's
 # API accepts "high", "medium", "low", "none" — see
@@ -1317,7 +1340,16 @@ def _convert_openai_content_to_anthropic(content):
     return converted
 
 
-def _build_anthropic_payload(model, messages, temperature, max_tokens, stream=False, tools=None):
+def _is_anthropic_oauth(headers) -> bool:
+    """True when the request authenticates with a Claude subscription OAuth
+    token (``Bearer sk-ant-oat…``) instead of an ``x-api-key`` API key."""
+    for k, v in (headers or {}).items():
+        if k.lower() == "authorization":
+            return isinstance(v, str) and v.startswith("Bearer sk-ant-oat")
+    return False
+
+
+def _build_anthropic_payload(model, messages, temperature, max_tokens, stream=False, tools=None, oauth_identity=False):
     """Convert OpenAI-style messages to Anthropic format."""
     system_parts = []
     chat_messages = []
@@ -1368,10 +1400,18 @@ def _build_anthropic_payload(model, messages, temperature, max_tokens, stream=Fa
         "messages": chat_messages,
         "max_tokens": max_tokens if max_tokens and max_tokens > 0 else 4096,
     }
-    # Opus 4.7+ removed the sampling parameters — sending `temperature` (even 0.0)
-    # returns HTTP 400. Omit it for those models; older Claude models still take it.
+    # Opus 4.7+ / Sonnet 5+ / Fable removed the sampling parameters — sending
+    # `temperature` (even 0.0) returns HTTP 400. Omit it for those models;
+    # older Claude models still take it.
     if not _anthropic_rejects_temperature(model):
         payload["temperature"] = temperature
+    # Sonnet 5 runs adaptive thinking when `thinking` is omitted. This adapter
+    # keeps conversation history in OpenAI format, so thinking blocks from
+    # earlier assistant tool turns cannot be replayed back unchanged (which
+    # Anthropic requires) — multi-round tool calls would 400. Run these models
+    # thinking-off; Fable (always-on, rejects an explicit disable) is excluded.
+    if _anthropic_thinking_on_by_default(model):
+        payload["thinking"] = {"type": "disabled"}
     if system_parts:
         system_text = "\n\n".join(system_parts)
         # Send `system` as a structured text block so we can attach a prompt-cache
@@ -1384,6 +1424,13 @@ def _build_anthropic_payload(model, messages, temperature, max_tokens, stream=Fa
         if tools or len(system_text) > 4000:
             system_block["cache_control"] = {"type": "ephemeral"}
         payload["system"] = [system_block]
+    if oauth_identity:
+        # Claude subscription (OAuth) requests are only accepted when the
+        # FIRST system block carries Claude Code's identity — prepend it and
+        # keep the real system prompt (with its cache breakpoint) after it.
+        from src.claude_subscription import CLAUDE_CODE_SYSTEM_PROMPT
+        identity_block = {"type": "text", "text": CLAUDE_CODE_SYSTEM_PROMPT}
+        payload["system"] = [identity_block] + list(payload.get("system") or [])
     if stream:
         payload["stream"] = True
     # Convert OpenAI-format tools to Anthropic format
@@ -1405,12 +1452,22 @@ def _build_anthropic_payload(model, messages, temperature, max_tokens, stream=Fa
     return payload
 
 def _build_anthropic_headers(headers):
-    """Convert Bearer auth to x-api-key for Anthropic."""
+    """Convert Bearer auth to x-api-key for Anthropic.
+
+    Exception: Claude subscription OAuth tokens (``sk-ant-oat…``) MUST stay on
+    ``Authorization: Bearer`` and carry the oauth beta header — converting them
+    to x-api-key breaks the request.
+    """
     h = {"Content-Type": "application/json", "anthropic-version": "2023-06-01"}
     if headers:
         for k, v in headers.items():
             if k.lower() == "authorization" and isinstance(v, str) and v.startswith("Bearer "):
-                h["x-api-key"] = v[7:]
+                token = v[7:]
+                if token.startswith("sk-ant-oat"):
+                    h["Authorization"] = v
+                    h.setdefault("anthropic-beta", "oauth-2025-04-20")
+                else:
+                    h["x-api-key"] = token
             else:
                 h[k] = v
     return h
@@ -1800,7 +1857,8 @@ def llm_call(url: str, model: str, messages: List[Dict], temperature: float = LL
     if provider == "anthropic":
         target_url = _normalize_anthropic_url(url)
         h = _build_anthropic_headers(headers)
-        payload = _build_anthropic_payload(model, messages_copy, temperature, max_tokens)
+        payload = _build_anthropic_payload(model, messages_copy, temperature, max_tokens,
+                                           oauth_identity=_is_anthropic_oauth(headers))
     elif provider == "ollama":
         target_url = _normalize_ollama_url(url)
         payload = _build_ollama_payload(
@@ -2004,7 +2062,8 @@ async def llm_call_async(
     if provider == "anthropic":
         target_url = _normalize_anthropic_url(url)
         h = _build_anthropic_headers(headers)
-        payload = _build_anthropic_payload(model, messages_copy, temperature, max_tokens)
+        payload = _build_anthropic_payload(model, messages_copy, temperature, max_tokens,
+                                           oauth_identity=_is_anthropic_oauth(headers))
     elif provider == "ollama":
         target_url = _normalize_ollama_url(url)
         h = {"Content-Type": "application/json"}
@@ -2159,7 +2218,8 @@ async def _stream_llm_inner(url: str, model: str, messages: List[Dict], temperat
     if provider == "anthropic":
         target_url = _normalize_anthropic_url(url)
         h = _build_anthropic_headers(headers)
-        payload = _build_anthropic_payload(model, messages_copy, temperature, max_tokens, stream=True, tools=tools)
+        payload = _build_anthropic_payload(model, messages_copy, temperature, max_tokens, stream=True, tools=tools,
+                                           oauth_identity=_is_anthropic_oauth(headers))
     elif provider == "ollama":
         target_url = _normalize_ollama_url(url)
         h = {"Content-Type": "application/json"}

@@ -5,7 +5,7 @@ import uiModule from './ui.js';
 import settingsModule from './settings.js';
 import { providerLogo, providerLogoFromUrl } from './providers.js';
 import { sortModelObjects } from './modelSort.js';
-import { PROVIDER_DEVICE_FLOWS, formatDeviceFlowError, runProviderDeviceFlow } from './providerDeviceFlow.js';
+import { PROVIDER_DEVICE_FLOWS, formatDeviceFlowError, runProviderDeviceFlow, submitProviderPasteCode } from './providerDeviceFlow.js';
 
 let initialized = false;
 let modalEl = null;
@@ -814,7 +814,9 @@ function initEndpointForm() {
       urlInput.value = '';
       urlInput.placeholder = deviceAuthProvider === 'copilot'
         ? 'GitHub Copilot uses GitHub account sign-in'
-        : 'ChatGPT Subscription uses OpenAI account sign-in';
+        : deviceAuthProvider === 'claude-subscription'
+          ? 'Claude Subscription uses Anthropic account sign-in'
+          : 'ChatGPT Subscription uses OpenAI account sign-in';
       urlInput.readOnly = true;
       if (apiKey) {
         apiKey.value = '';
@@ -1162,6 +1164,49 @@ function initEndpointForm() {
         onStart: ({ start, authUrl }) => {
           if (triggerEl) triggerEl.textContent = 'Waiting...';
           status.className = '';
+          if (config.pasteCode) {
+            // Paste-code flow (Claude Subscription): the authorize page shows a
+            // `code#state` string after approval — no device code to display.
+            status.innerHTML =
+              '<div class="adm-copilot-panel">' +
+                '<div class="adm-copilot-wait"><span class="admin-spinner"></span>' +
+                  '<span>Sign in, approve, then paste the code shown afterwards.</span></div>' +
+                // esc(), not encodeURI(): the URL is already percent-encoded and
+                // encodeURI would double-encode the % signs (scope=org%253A...).
+                '<a class="admin-btn-add adm-copilot-auth" href="' + esc(authUrl || '') + '" target="_blank" rel="noopener">Authorize with Anthropic ↗</a>' +
+                '<div class="adm-copilot-coderow">' +
+                  '<input type="text" class="adm-paste-code-input" placeholder="Paste code (code#state)" autocomplete="off" style="flex:1;min-width:0;height:28px;box-sizing:border-box;">' +
+                  '<button type="button" class="admin-btn-sm adm-paste-code-submit">Submit</button>' +
+                '</div>' +
+                '<div class="adm-paste-code-msg admin-error" style="display:none;"></div>' +
+              '</div>';
+            const input = status.querySelector('.adm-paste-code-input');
+            const submit = status.querySelector('.adm-paste-code-submit');
+            const errBox = status.querySelector('.adm-paste-code-msg');
+            const doSubmit = async () => {
+              const code = (input.value || '').trim();
+              if (!code) return;
+              submit.disabled = true;
+              submit.textContent = 'Checking...';
+              errBox.style.display = 'none';
+              try {
+                await submitProviderPasteCode(providerKey, start.poll_id, code);
+                submit.textContent = 'Finishing...';
+                // The running poll loop resolves the flow as authorized.
+              } catch (err) {
+                submit.disabled = false;
+                submit.textContent = 'Submit';
+                errBox.textContent = formatDeviceFlowError(err, 'Code exchange failed');
+                errBox.style.display = '';
+              }
+            };
+            submit.addEventListener('click', doSubmit);
+            input.addEventListener('keydown', (ev) => {
+              if (ev.key === 'Enter') { ev.preventDefault(); doSubmit(); }
+            });
+            input.focus();
+            return;
+          }
           const authLabel = providerKey === 'copilot' ? 'Authorize on GitHub' : 'Authorize with OpenAI';
           const waitLabel = providerKey === 'copilot' ? 'Waiting for GitHub authorization...' : 'Waiting for ChatGPT authorization...';
           status.innerHTML =

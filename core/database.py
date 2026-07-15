@@ -478,6 +478,10 @@ class ProviderAuthSession(TimestampMixin, Base):
     access_token = Column(EncryptedText, nullable=True)
     refresh_token = Column(EncryptedText, nullable=True)
     last_refresh = Column(DateTime, nullable=True)
+    # Absolute access-token expiry. Needed for providers whose tokens are not
+    # JWTs (Claude subscription `sk-ant-oat...`), where expiry can't be decoded
+    # from the token itself and only arrives as `expires_in` at issue time.
+    expires_at = Column(DateTime, nullable=True)
     auth_mode = Column(String, nullable=True)
 
 class McpServer(TimestampMixin, Base):
@@ -1089,6 +1093,30 @@ def _migrate_add_pipeline_state_column():
             logging.getLogger(__name__).info("Migrated: added 'pipeline_state' column to tickets")
     except Exception as e:
         logging.getLogger(__name__).warning(f"pipeline_state migration failed: {e}")
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _migrate_add_provider_auth_expires_at_column():
+    """Add expires_at to provider_auth_sessions (Claude subscription OAuth)."""
+    import sqlite3
+    db_path = DATABASE_URL.replace("sqlite:///", "")
+    if not os.path.exists(db_path):
+        return
+    conn = None
+    try:
+        conn = sqlite3.connect(db_path)
+        cursor = conn.execute("PRAGMA table_info(provider_auth_sessions)")
+        columns = [row[1] for row in cursor.fetchall()]
+        if columns and "expires_at" not in columns:
+            conn.execute("ALTER TABLE provider_auth_sessions ADD COLUMN expires_at DATETIME")
+            conn.commit()
+            logging.getLogger(__name__).info("Migrated: added 'expires_at' column to provider_auth_sessions")
+    except Exception as e:
+        logging.getLogger(__name__).warning(f"provider_auth expires_at migration failed: {e}")
     finally:
         try:
             conn.close()
@@ -2011,6 +2039,7 @@ def init_db():
     _migrate_add_model_endpoint_refresh_columns()
     _migrate_add_model_endpoint_owner_column()
     _migrate_add_provider_auth_id_column()
+    _migrate_add_provider_auth_expires_at_column()
     _migrate_add_supports_tools_column()
     _migrate_add_task_run_model_column()
     _migrate_add_owner_column()

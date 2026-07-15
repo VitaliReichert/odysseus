@@ -17,7 +17,36 @@ export const PROVIDER_DEVICE_FLOWS = {
       return start?.verification_uri || '';
     },
   },
+  'claude-subscription': {
+    label: 'Claude Subscription',
+    startUrl: '/api/claude-subscription/device/start',
+    pollUrl: '/api/claude-subscription/device/poll',
+    completeUrl: '/api/claude-subscription/device/complete',
+    // No device code to display — the user opens the authorize URL, approves,
+    // and pastes the shown `code#state` string back into the UI.
+    pasteCode: true,
+    authUrl(start) {
+      return start?.authorize_url || start?.verification_uri || '';
+    },
+  },
 };
+
+// Submit the pasted authorization code for a paste-code provider. The running
+// poll loop picks up the result and resolves the flow as 'authorized'.
+export async function submitProviderPasteCode(provider, pollId, code, options = {}) {
+  const cfg = PROVIDER_DEVICE_FLOWS[provider];
+  if (!cfg || !cfg.completeUrl) throw new Error(`Provider ${provider} does not accept pasted codes`);
+  const fetchImpl = options.fetchImpl || globalThis.fetch?.bind(globalThis);
+  if (!fetchImpl) throw new Error('Fetch API is unavailable');
+  const fd = _formData();
+  fd.append('poll_id', pollId);
+  fd.append('code', code);
+  return _fetchJson(fetchImpl, cfg.completeUrl, {
+    method: 'POST',
+    body: fd,
+    credentials: 'same-origin',
+  }, `${cfg.label} code exchange failed`);
+}
 
 function _formData() {
   if (typeof FormData !== 'undefined') return new FormData();

@@ -309,7 +309,12 @@ def try_fallback_endpoint(sess, session_id: str) -> dict | None:
             new_model = models[0]
             chat_url = build_chat_url(base)
             new_headers = build_headers(api_key, base)
-            persisted_headers = {} if is_chatgpt_subscription_base(base) else new_headers
+            try:
+                from src.claude_subscription import is_claude_oauth_token as _is_oat
+                _rotating_bearer = _is_oat(api_key)
+            except Exception:
+                _rotating_bearer = False
+            persisted_headers = {} if (is_chatgpt_subscription_base(base) or _rotating_bearer) else new_headers
 
             sess.model = new_model
             sess.endpoint_url = chat_url
@@ -477,6 +482,21 @@ def _has_auth_keys(headers) -> bool:
     )
 
 
+def _headers_have_claude_oauth(headers) -> bool:
+    """True if headers carry a Claude subscription OAuth bearer (sk-ant-oat…).
+
+    Unlike ChatGPT Subscription there is no unique base URL to key on —
+    api.anthropic.com also serves API-key endpoints — so the short-lived
+    subscription bearer is detected by its token format.
+    """
+    if not isinstance(headers, dict):
+        return False
+    for k, v in headers.items():
+        if k.lower() == 'authorization':
+            return isinstance(v, str) and v.startswith('Bearer sk-ant-oat')
+    return False
+
+
 def resolve_session_auth(sess, session_id: str, owner: Optional[str] = None):
     """Ensure session has auth headers — resolve from endpoint DB if missing."""
     try:
@@ -485,7 +505,8 @@ def resolve_session_auth(sess, session_id: str, owner: Optional[str] = None):
     except Exception:
         is_chatgpt_subscription = False
     has_auth = _has_auth_keys(sess.headers)
-    if has_auth and not is_chatgpt_subscription:
+    is_claude_subscription = _headers_have_claude_oauth(sess.headers)
+    if has_auth and not (is_chatgpt_subscription or is_claude_subscription):
         return
 
     try:
@@ -514,7 +535,12 @@ def resolve_session_auth(sess, session_id: str, owner: Optional[str] = None):
                     # No usable key (e.g. ChatGPT Subscription needs re-auth).
                     return
                 sess.headers = build_headers(api_key, base)
-                if is_chatgpt_subscription:
+                try:
+                    from src.claude_subscription import is_claude_oauth_token
+                    resolved_claude_oauth = is_claude_oauth_token(api_key)
+                except Exception:
+                    resolved_claude_oauth = False
+                if is_chatgpt_subscription or is_claude_subscription or resolved_claude_oauth:
                     # The bearer is short-lived and re-resolved per request, so it
                     # stays request-local and is never written to the plaintext
                     # sessions.headers column. Proactively strip any bearer an

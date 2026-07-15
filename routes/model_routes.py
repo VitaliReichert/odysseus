@@ -851,6 +851,25 @@ def _ollama_model_names(data: Any) -> List[str]:
     return out
 
 
+def _endpoint_runtime_key(ep) -> Optional[str]:
+    """Probe key for an endpoint row: the static api_key, or — for
+    subscription endpoints (ChatGPT/Claude, provider_auth_id set, api_key
+    NULL) — the resolved short-lived bearer. Probing those with api_key=None
+    silently degrades: Anthropic falls back to the hardcoded model list and
+    OVERWRITES the good cached_models with it."""
+    api_key = getattr(ep, "api_key", None)
+    if api_key or not getattr(ep, "provider_auth_id", None):
+        return api_key
+    try:
+        from src.endpoint_resolver import resolve_endpoint_runtime
+        _base, key = resolve_endpoint_runtime(ep, owner=getattr(ep, "owner", None))
+        return key
+    except Exception as e:
+        logger.debug("provider-auth key resolution failed for endpoint %s: %s",
+                     getattr(ep, "id", "?"), e)
+        return None
+
+
 def _probe_endpoint(base_url: str, api_key: str = None, timeout: int = 5) -> List[str]:
     """Probe a base URL's /models endpoint and return list of model IDs.
     For Anthropic, queries their /v1/models API, falling back to hardcoded list."""
@@ -864,6 +883,12 @@ def _probe_endpoint(base_url: str, api_key: str = None, timeout: int = 5) -> Lis
             return fetch_available_models(api_key, timeout=timeout)
         return []
     if provider == "anthropic":
+        from src.claude_subscription import is_claude_oauth_token
+        if is_claude_oauth_token(api_key):
+            # Claude Subscription: OAuth bearer + oauth beta header, with a
+            # current-generation fallback list baked into the helper.
+            from src.claude_subscription import fetch_available_models
+            return fetch_available_models(api_key, timeout=timeout)
         # Try Anthropic's /v1/models endpoint first
         url = _safe_build_models_url(base)
         headers = {"anthropic-version": "2023-06-01"}
@@ -1322,7 +1347,10 @@ def setup_model_routes(model_discovery):
                             continue
                         groups.setdefault(info["key"], {
                             "base": info["base"],
-                            "api_key": info["api_key"],
+                            # Resolve provider-auth bearers only for endpoints
+                            # that actually refresh (avoids token churn for the
+                            # manual/disabled ones filtered out above).
+                            "api_key": info["api_key"] or _endpoint_runtime_key(ep),
                             "timeout": info["timeout"],
                             "endpoint_ids": [],
                         })["endpoint_ids"].append(info["id"])
@@ -1696,7 +1724,7 @@ def setup_model_routes(model_discovery):
                     "id": ep.id,
                     "name": ep.name,
                     "base_url": ep.base_url,
-                    "api_key": ep.api_key,
+                    "api_key": _endpoint_runtime_key(ep),
                 })
         finally:
             db.close()
@@ -2089,7 +2117,7 @@ def setup_model_routes(model_discovery):
             ep = db.query(ModelEndpoint).filter(ModelEndpoint.id == ep_id).first()
             if not ep:
                 raise HTTPException(404, "Endpoint not found")
-            ep_data = {"id": ep.id, "name": ep.name, "base_url": ep.base_url, "api_key": ep.api_key}
+            ep_data = {"id": ep.id, "name": ep.name, "base_url": ep.base_url, "api_key": _endpoint_runtime_key(ep)}
         finally:
             db.close()
 
@@ -2153,7 +2181,7 @@ def setup_model_routes(model_discovery):
                 category = _classify_endpoint(base, kind)
                 timeout = _manual_refresh_timeout(ep, category, refresh_timeout)
                 try:
-                    probed = _probe_endpoint(base, ep.api_key, timeout=timeout)
+                    probed = _probe_endpoint(base, _endpoint_runtime_key(ep), timeout=timeout)
                 except Exception as exc:
                     logger.warning("Manual model refresh failed for endpoint %s at %s: %s", ep_id, base, exc)
                     probed = []

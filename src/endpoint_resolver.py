@@ -116,12 +116,32 @@ def resolve_endpoint_runtime(ep, owner: Optional[str] = None) -> Tuple[str, Opti
     api_key = getattr(ep, "api_key", None)
     auth_id = getattr(ep, "provider_auth_id", None)
     if auth_id:
-        from src.chatgpt_subscription import resolve_runtime_credentials
+        # Dispatch on the auth session's provider — each subscription module
+        # only resolves rows of its own provider.
+        if _provider_auth_kind(auth_id) == "claude-subscription":
+            from src.claude_subscription import resolve_runtime_credentials
+        else:
+            from src.chatgpt_subscription import resolve_runtime_credentials
 
         creds = resolve_runtime_credentials(auth_id, owner=owner)
         base = normalize_base(creds.get("base_url") or base)
         api_key = creds.get("api_key")
     return base, api_key
+
+
+def _provider_auth_kind(auth_id: str) -> str:
+    """Provider string of a ProviderAuthSession row ('' when missing)."""
+    from core.database import ProviderAuthSession, SessionLocal
+    db = SessionLocal()
+    try:
+        row = (
+            db.query(ProviderAuthSession.provider)
+            .filter(ProviderAuthSession.id == auth_id)
+            .first()
+        )
+        return (row[0] if row else "") or ""
+    finally:
+        db.close()
 
 
 # Cache for Tailscale hostname → IP resolution
@@ -282,6 +302,11 @@ def build_headers(api_key: Optional[str], base: str) -> Dict[str, str]:
     provider = _detect_provider(base)
     headers: Dict[str, str] = {}
     if provider == "anthropic":
+        from src.claude_subscription import claude_headers, is_claude_oauth_token
+        if is_claude_oauth_token(api_key):
+            # Claude subscription OAuth token: Bearer + oauth beta header
+            # instead of x-api-key (same host as API-key endpoints).
+            return claude_headers(api_key)
         if api_key:
             headers["x-api-key"] = api_key
         headers["anthropic-version"] = "2023-06-01"

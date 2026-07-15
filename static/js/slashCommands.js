@@ -21,7 +21,7 @@ import workspaceModule from './workspace.js';
 import settingsModule from './settings.js';
 import cookbookModule from './cookbook.js';
 import { EVAL_PROMPTS } from './compare/index.js';
-import { PROVIDER_DEVICE_FLOWS, formatDeviceFlowError, runProviderDeviceFlow } from './providerDeviceFlow.js';
+import { PROVIDER_DEVICE_FLOWS, formatDeviceFlowError, runProviderDeviceFlow, submitProviderPasteCode } from './providerDeviceFlow.js';
 
 // ── Module state ──────────────────────────────────────────────────────
 
@@ -64,6 +64,7 @@ const SETUP_PROVIDER_NAMES = ['deepseek', 'openai', 'openrouter', 'ollama', 'xai
 const SETUP_DEVICE_AUTH_PROVIDERS = [
   { key: 'copilot', name: 'GitHub Copilot', aliases: ['github'], command: '/setup copilot' },
   { key: 'chatgpt-subscription', name: 'ChatGPT Subscription', aliases: ['chatgptsubscription', 'chatgpt-sub', 'codex'], command: '/setup chatgpt-subscription' },
+  { key: 'claude-subscription', name: 'Claude Subscription', aliases: ['claudesubscription', 'claude-sub', 'claude', 'claude-code', 'claudecode'], command: '/setup claude-subscription' },
 ];
 const SETUP_PROVIDER_HINT_NAMES = SETUP_PROVIDER_NAMES.concat(SETUP_DEVICE_AUTH_PROVIDERS.map(provider => provider.key));
 const SETUP_PROVIDER_HINT = SETUP_PROVIDER_HINT_NAMES.slice(0, -1).join(', ') + ', or ' + SETUP_PROVIDER_HINT_NAMES[SETUP_PROVIDER_HINT_NAMES.length - 1];
@@ -5036,6 +5037,51 @@ async function _setupProviderDeviceFlow(providerKey) {
       onStart: async ({ start, authUrl }) => {
         const place = providerKey === 'copilot' ? 'GitHub' : 'OpenAI';
         const action = providerKey === 'copilot' ? 'approve the request' : 'enter the code';
+        if (config.pasteCode) {
+          // Paste-code flow (Claude Subscription): the authorize page shows a
+          // `code#state` string after approval — paste it into the inline field.
+          const uid = 'sub-paste-' + Math.random().toString(36).slice(2, 10);
+          slashReply(
+            '<div class="setup-guide-no-censor" style="display:grid;gap:6px;">' +
+              '<div>Open this URL, sign in with your Claude account, approve, then paste the code shown afterwards. Waiting...</div>' +
+              '<div><a href="' + uiModule.esc(authUrl || '') + '" target="_blank" rel="noopener noreferrer">' + uiModule.esc(authUrl || '') + '</a></div>' +
+              '<div style="display:flex;gap:6px;align-items:center;">' +
+                '<input type="text" id="' + uid + '-input" placeholder="Paste code (code#state)" autocomplete="off" style="flex:1;min-width:0;">' +
+                '<button type="button" id="' + uid + '-btn" class="admin-btn-sm">Submit</button>' +
+              '</div>' +
+              '<div id="' + uid + '-msg" style="display:none;color:var(--danger,#e05555);"></div>' +
+            '</div>'
+          );
+          const inputEl = document.getElementById(uid + '-input');
+          const btnEl = document.getElementById(uid + '-btn');
+          const msgEl = document.getElementById(uid + '-msg');
+          if (inputEl && btnEl) {
+            const doSubmit = async () => {
+              const code = (inputEl.value || '').trim();
+              if (!code) return;
+              btnEl.disabled = true;
+              btnEl.textContent = 'Checking...';
+              if (msgEl) msgEl.style.display = 'none';
+              try {
+                await submitProviderPasteCode(providerKey, start.poll_id, code);
+                btnEl.textContent = 'Finishing...';
+                // The running poll loop resolves the flow as authorized.
+              } catch (err) {
+                btnEl.disabled = false;
+                btnEl.textContent = 'Submit';
+                if (msgEl) {
+                  msgEl.textContent = formatDeviceFlowError(err, 'Code exchange failed');
+                  msgEl.style.display = '';
+                }
+              }
+            };
+            btnEl.addEventListener('click', doSubmit);
+            inputEl.addEventListener('keydown', (ev) => {
+              if (ev.key === 'Enter') { ev.preventDefault(); doSubmit(); }
+            });
+          }
+          return;
+        }
         if (providerKey === 'chatgpt-subscription') {
           slashReply(
             '<div class="setup-guide-no-censor" style="display:grid;gap:6px;">' +
@@ -5049,7 +5095,7 @@ async function _setupProviderDeviceFlow(providerKey) {
         await _setupReply(`Opening ${place} - ${action} (code ${start.user_code}). Waiting...`);
       },
       openWindow: (url) => {
-        if (providerKey === 'chatgpt-subscription') return;
+        if (providerKey === 'chatgpt-subscription' || config.pasteCode) return;
         try { if (url) window.open(url, '_blank', 'noopener'); } catch (e) {}
       },
     });
