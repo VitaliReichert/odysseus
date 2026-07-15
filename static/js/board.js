@@ -15,6 +15,7 @@
 
 import * as Modals from './modalManager.js';
 import { makeWindowDraggable } from './windowDrag.js';
+import { mdToHtml } from './markdown.js';
 
 const API_BASE = window.location.origin;
 const STATUSES = ['New', 'Ready', 'Working', 'Reviewable', 'Done'];
@@ -28,6 +29,8 @@ let _dragId = null;
 let _detailId = null;
 let _composerStatus = null;
 let _stylesInjected = false;
+let _aiPollTimer = null;
+let _detailSig = null;      // signature of the currently-rendered detail (skip no-op re-renders)
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -139,6 +142,16 @@ async function _deleteComment(ticketId, commentId) {
   if (!res.ok) throw new Error('HTTP ' + res.status);
 }
 
+async function _assignAI(id) {
+  const res = await fetch(`${API_BASE}/api/tickets/${id}/assign-ai`, {
+    method: 'POST', credentials: 'same-origin',
+  });
+  let data = {};
+  try { data = await res.json(); } catch (e) { /* empty body */ }
+  if (!res.ok) throw new Error(data.detail || data.error || ('HTTP ' + res.status));
+  return data;
+}
+
 // ---------------------------------------------------------------------------
 // Styles (injected once; token-driven so themes apply automatically)
 // ---------------------------------------------------------------------------
@@ -197,6 +210,17 @@ function _injectStyles() {
   .board-chip.prio-low { opacity: 0.75; }
   .board-card-meta { font-size: 10px; opacity: 0.55; display: inline-flex; align-items: center; gap: 4px; }
   .board-card-src { margin-left: auto; font-size: 10px; opacity: 0.5; }
+  .board-ai-pill { font-size: 10px; padding: 1px 7px; border-radius: 10px; display: inline-flex; align-items: center; gap: 4px;
+                   color: var(--accent, #8b5cf6); border: 1px solid color-mix(in srgb, var(--accent, #8b5cf6) 45%, transparent);
+                   background: color-mix(in srgb, var(--accent, #8b5cf6) 12%, transparent); }
+  .board-card.board-ai-running { border-color: color-mix(in srgb, var(--accent, #8b5cf6) 55%, transparent);
+                   box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent, #8b5cf6) 30%, transparent) inset; }
+  .board-ai-pill .board-ai-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent, #8b5cf6); animation: board-ai-pulse 1.1s ease-in-out infinite; }
+  @keyframes board-ai-pulse { 0%,100% { opacity: 0.35; } 50% { opacity: 1; } }
+  .board-ai-box { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 8px;
+                  border: 1px solid color-mix(in srgb, var(--accent, #8b5cf6) 28%, transparent);
+                  background: color-mix(in srgb, var(--accent, #8b5cf6) 6%, transparent); }
+  .board-ai-box .board-card-meta { opacity: 0.75; }
   .board-column-add { margin: 0 9px 9px; }
   .board-add-btn { width: 100%; text-align: left; font-family: inherit; font-size: 12px; padding: 7px 10px; border-radius: 7px;
                    border: 1px dashed color-mix(in srgb, var(--fg) 22%, transparent); background: transparent; color: var(--fg); opacity: 0.7; cursor: pointer; }
@@ -228,6 +252,31 @@ function _injectStyles() {
   .board-comment-head { display: flex; align-items: center; gap: 6px; font-size: 11px; opacity: 0.7; margin-bottom: 3px; }
   .board-comment-author { font-weight: 600; opacity: 0.9; }
   .board-comment-body { font-size: 13px; white-space: pre-wrap; word-break: break-word; }
+  /* rendered markdown (comments + description) */
+  .board-md { font-size: 13px; line-height: 1.5; word-break: break-word; white-space: normal; }
+  .board-md > *:first-child { margin-top: 0; }
+  .board-md > *:last-child { margin-bottom: 0; }
+  .board-md p { margin: 0 0 8px; }
+  .board-md ul, .board-md ol { margin: 4px 0 8px; padding-left: 20px; }
+  .board-md li { margin: 2px 0; }
+  .board-md h1, .board-md h2, .board-md h3, .board-md h4 { margin: 10px 0 6px; line-height: 1.25; font-weight: 650; }
+  .board-md h1 { font-size: 16px; } .board-md h2 { font-size: 15px; } .board-md h3 { font-size: 14px; } .board-md h4 { font-size: 13px; }
+  .board-md code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
+                   background: color-mix(in srgb, var(--fg) 9%, transparent); padding: 1px 5px; border-radius: 4px; }
+  .board-md pre { background: color-mix(in srgb, var(--fg) 7%, transparent); border: 1px solid var(--border);
+                  border-radius: 8px; padding: 10px; overflow-x: auto; margin: 6px 0; position: relative; }
+  .board-md pre code { background: none; padding: 0; font-size: 12px; }
+  .board-md pre .run-code, .board-md pre .edit-code, .board-md pre .copy-code { display: none; } /* not wired in tickets */
+  .board-md blockquote { margin: 6px 0; padding: 2px 10px; border-left: 3px solid var(--border); opacity: 0.85; }
+  .board-md a { color: var(--accent, #8b5cf6); text-decoration: underline; }
+  .board-md table { border-collapse: collapse; margin: 6px 0; display: block; overflow-x: auto; }
+  .board-md th, .board-md td { border: 1px solid var(--border); padding: 4px 8px; font-size: 12px; }
+  .board-md hr { border: none; border-top: 1px solid var(--border); margin: 10px 0; }
+  #bd-desc-view { border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px;
+                  background: color-mix(in srgb, var(--fg) 2%, transparent); }
+  .board-md-edit { float: right; font-family: inherit; font-size: 11px; text-transform: none; letter-spacing: 0;
+                   background: none; border: none; color: var(--fg); opacity: 0.55; cursor: pointer; padding: 0; }
+  .board-md-edit:hover { opacity: 1; }
   .board-comment-del { margin-left: auto; cursor: pointer; opacity: 0.4; background: none; border: none; color: var(--fg); font-size: 13px; }
   .board-comment-del:hover { opacity: 1; color: var(--red); }
   .board-history { display: flex; flex-direction: column; gap: 6px; }
@@ -473,18 +522,73 @@ function _renderBoard() {
   if (_composerStatus) _openComposer(_composerStatus, true);
 }
 
+// Render (untrusted) markdown to sanitized HTML via the shared chat renderer.
+function _md(text) {
+  const s = (text == null ? '' : String(text)).trim();
+  if (!s) return '';
+  try { return mdToHtml(s); } catch (e) { return _esc(s); }
+}
+
+// Flatten markdown to a clean one-line-ish preview for the small board cards.
+function _plainPreview(s) {
+  return String(s || '')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/^\s{0,3}>\s?/gm, '')
+    .replace(/^\s*[-*+]\s+/gm, '• ')
+    .replace(/^\s*\d+\.\s+/gm, '')
+    .replace(/(\*\*|__)(.*?)\1/g, '$2')
+    .replace(/(\*|_)(.*?)\1/g, '$2')
+    .replace(/~~(.*?)~~/g, '$2')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+// Compact signature of what the detail view shows. Used to skip no-op
+// re-renders during the AI poll so the open ticket doesn't flicker.
+function _detailSignature(t) {
+  const ps = (t && t.pipeline_state && typeof t.pipeline_state === 'object') ? t.pipeline_state : null;
+  const comments = (t && t.comments) || [];
+  const last = comments.length ? comments[comments.length - 1] : null;
+  return JSON.stringify({
+    st: t.status, pr: t.priority || '', as: t.assignee || '',
+    ti: t.title || '', de: t.description || '',
+    n: comments.length, lc: last ? (last.id || last.created_at || '') : '',
+    ps: ps ? [ps.status || '', ps.stage || ''] : null,
+  });
+}
+
+function _pipelineState(t) {
+  const ps = t && t.pipeline_state;
+  if (!ps || typeof ps !== 'object') return null;
+  return ps;
+}
+
+function _isAiRunning(t) {
+  const ps = _pipelineState(t);
+  return !!(ps && ps.status === 'running');
+}
+
 function _cardHtml(t) {
   const prio = t.priority ? `<span class="board-chip prio-${_esc(t.priority)}">${_esc(t.priority)}</span>` : '';
   const assignee = t.assignee ? `<span class="board-card-meta">@${_esc(t.assignee)}</span>` : '';
   const comments = (t.comment_count && t.comment_count > 0)
     ? `<span class="board-card-meta" title="comments">💬 ${t.comment_count}</span>` : '';
-  const desc = t.description ? `<div class="board-card-desc">${_esc(t.description)}</div>` : '';
+  const desc = t.description ? `<div class="board-card-desc">${_esc(_plainPreview(t.description))}</div>` : '';
   const src = t.source === 'agent' ? '<span class="board-card-src" title="created by AI">✦ AI</span>' : '';
+  const ps = _pipelineState(t);
+  const running = _isAiRunning(t);
+  const aiPill = running
+    ? `<span class="board-ai-pill" title="AI pipeline running"><span class="board-ai-dot"></span>✦ ${_esc(ps.stage || 'AI')}</span>`
+    : '';
   return `
-    <div class="board-card" draggable="true" data-id="${_esc(t.id)}">
+    <div class="board-card${running ? ' board-ai-running' : ''}" draggable="true" data-id="${_esc(t.id)}">
       <div class="board-card-title">${_esc(t.title || 'Untitled')}</div>
       ${desc}
-      <div class="board-card-foot">${prio}${assignee}${comments}${src}</div>
+      <div class="board-card-foot">${prio}${assignee}${comments}${aiPill}${src}</div>
     </div>`;
 }
 
@@ -643,6 +747,7 @@ async function _openDetail(id) {
   modal.id = 'board-detail-modal';
   modal.innerHTML = _detailHtml(data);
   document.body.appendChild(modal);
+  _detailSig = _detailSignature(data);
 
   modal.addEventListener('click', (e) => { if (e.target === modal) _closeDetail(); });
   _bindDetailEvents(modal, data);
@@ -652,6 +757,39 @@ function _closeDetail() {
   const m = document.getElementById('board-detail-modal');
   if (m) m.remove();
   _detailId = null;
+  _detailSig = null;
+  if (_aiPollTimer) { clearTimeout(_aiPollTimer); _aiPollTimer = null; }
+}
+
+function _aiSectionHtml(t) {
+  const ps = _pipelineState(t);
+  const running = _isAiRunning(t);
+  if (running) {
+    const stage = ps.stage ? _esc(ps.stage) : 'AI';
+    return `
+      <div class="board-ai-box" id="bd-ai-box">
+        <span class="board-ai-pill"><span class="board-ai-dot"></span>✦ AI working…</span>
+        <span class="board-card-meta" id="bd-ai-status">Stage: ${stage}</span>
+      </div>`;
+  }
+  // Show assign button only for a fresh New ticket that is not already enrolled.
+  if (t.status === 'New' && !ps) {
+    return `
+      <div class="board-ai-box" id="bd-ai-box">
+        <button class="board-btn" id="bd-assign-ai" title="Assign the AI pipeline to this ticket">✦ Assign to AI</button>
+        <span class="board-card-meta" id="bd-ai-status"></span>
+      </div>`;
+  }
+  // Enrolled but not currently running → surface the parked/errored/finished state.
+  if (ps && ps.status && ps.status !== 'done') {
+    const label = ps.status === 'error' ? '⚠️ AI stopped' : `✦ AI: ${_esc(ps.status)}`;
+    const detail = ps.stage ? ` (${_esc(ps.stage)})` : '';
+    return `
+      <div class="board-ai-box" id="bd-ai-box">
+        <span class="board-card-meta" id="bd-ai-status">${label}${detail}</span>
+      </div>`;
+  }
+  return '';
 }
 
 function _detailHtml(t) {
@@ -682,8 +820,11 @@ function _detailHtml(t) {
             <input class="board-input" id="bd-assignee" value="${_esc(t.assignee || '')}" placeholder="—"></div>
         </div>
         <div class="board-field">
-          <label>Description</label>
-          <textarea class="board-textarea" id="bd-description" placeholder="Add a description…">${_esc(t.description || '')}</textarea>
+          <label>Description
+            <button class="board-md-edit" id="bd-desc-edit" title="Edit description">✏️ Edit</button>
+          </label>
+          <div class="board-md" id="bd-desc-view">${t.description ? _md(t.description) : '<span style="opacity:.4">No description</span>'}</div>
+          <textarea class="board-textarea" id="bd-description" placeholder="Add a description…" style="display:none">${_esc(t.description || '')}</textarea>
         </div>
         <div style="display:flex;gap:8px;align-items:center;">
           <button class="board-btn primary" id="bd-save">Save changes</button>
@@ -691,6 +832,8 @@ function _detailHtml(t) {
           <span style="flex:1"></span>
           <span class="board-card-meta">created ${_esc(_timeAgo(t.created_at))}</span>
         </div>
+
+        ${_aiSectionHtml(t)}
 
         <div class="board-section-title">Comments</div>
         <div id="bd-comments">${comments}</div>
@@ -713,7 +856,7 @@ function _commentHtml(c) {
         <span>· ${_esc(_timeAgo(c.created_at))}</span>
         <button class="board-comment-del" data-id="${_esc(c.id)}" title="Delete">🗑</button>
       </div>
-      <div class="board-comment-body">${_esc(c.body)}</div>
+      <div class="board-comment-body board-md">${_md(c.body)}</div>
     </div>`;
 }
 
@@ -733,6 +876,26 @@ function _historyHtml(e) {
 function _bindDetailEvents(modal, data) {
   const id = data.id;
   modal.querySelector('#board-detail-close').addEventListener('click', () => _closeDetail());
+
+  const descEditBtn = modal.querySelector('#bd-desc-edit');
+  if (descEditBtn) {
+    descEditBtn.addEventListener('click', () => {
+      const view = modal.querySelector('#bd-desc-view');
+      const ta = modal.querySelector('#bd-description');
+      if (!ta) return;
+      const editing = ta.style.display !== 'none';
+      if (editing) {
+        ta.style.display = 'none';
+        if (view) view.style.display = '';
+        descEditBtn.textContent = '✏️ Edit';
+      } else {
+        if (view) view.style.display = 'none';
+        ta.style.display = '';
+        ta.focus();
+        descEditBtn.textContent = '👁 Preview';
+      }
+    });
+  }
 
   modal.querySelector('#bd-status').addEventListener('change', async (e) => {
     try {
@@ -793,18 +956,103 @@ function _bindDetailEvents(modal, data) {
       } catch (_) { _toast('Failed to delete comment'); }
     });
   });
+
+  const assignBtn = modal.querySelector('#bd-assign-ai');
+  if (assignBtn) {
+    assignBtn.addEventListener('click', async () => {
+      assignBtn.disabled = true;
+      const status = modal.querySelector('#bd-ai-status');
+      if (status) status.textContent = 'Starting…';
+      try {
+        await _assignAI(id);
+        await _fetchTickets();
+        if (document.getElementById(MODAL_ID)) _renderBoard();
+        await _reloadDetail(id);
+        _scheduleAiPoll(id);
+      } catch (e) {
+        assignBtn.disabled = false;
+        if (status) status.textContent = 'Error: ' + (e && e.message ? e.message : 'unknown');
+        _toast('AI assignment failed');
+      }
+    });
+  }
+
+  // Keep the detail view live while the pipeline runs.
+  if (_isAiRunning(data)) _scheduleAiPoll(id);
 }
 
+// Light polling so streamed comments and column changes appear live while the
+// AI pipeline works. Stops automatically once the pipeline is no longer running.
+function _scheduleAiPoll(id) {
+  if (_aiPollTimer) { clearTimeout(_aiPollTimer); _aiPollTimer = null; }
+  _aiPollTimer = setTimeout(async () => {
+    _aiPollTimer = null;
+    if (_detailId !== id) return;
+    await _fetchTickets();
+    const changed = await _reloadDetail(id);
+    // Only repaint the board when something actually changed, so neither the
+    // board nor the open ticket flickers every 4s.
+    if (changed && document.getElementById(MODAL_ID)) _renderBoard();
+    const t = _tickets.find(x => x.id === id);
+    if (_detailId === id && t && _isAiRunning(t)) _scheduleAiPoll(id);
+  }, 4000);
+}
+
+// Capture in-progress editing + scroll so a re-render doesn't wipe them.
+function _captureDetailState(modal) {
+  const active = document.activeElement;
+  const cInput = modal.querySelector('#bd-comment-input');
+  const dInput = modal.querySelector('#bd-description');
+  const body = modal.querySelector('.board-detail-body');
+  return {
+    comment: cInput ? cInput.value : '',
+    commentFocused: !!(cInput && active === cInput),
+    desc: dInput ? dInput.value : null,
+    descEditing: !!(dInput && dInput.style.display !== 'none'),
+    descFocused: !!(dInput && active === dInput),
+    scrollTop: body ? body.scrollTop : 0,
+  };
+}
+
+function _restoreDetailState(modal, st) {
+  if (!st) return;
+  const cInput = modal.querySelector('#bd-comment-input');
+  if (cInput && st.comment) cInput.value = st.comment;
+  const dInput = modal.querySelector('#bd-description');
+  const dView = modal.querySelector('#bd-desc-view');
+  const dEditBtn = modal.querySelector('#bd-desc-edit');
+  if (dInput && st.descEditing) {                 // keep the user's unsaved edit + edit mode
+    if (st.desc != null) dInput.value = st.desc;
+    dInput.style.display = '';
+    if (dView) dView.style.display = 'none';
+    if (dEditBtn) dEditBtn.textContent = '👁 Preview';
+  }
+  if (cInput && st.commentFocused) {
+    cInput.focus();
+    try { cInput.setSelectionRange(cInput.value.length, cInput.value.length); } catch (_) {}
+  } else if (dInput && st.descFocused && st.descEditing) {
+    dInput.focus();
+  }
+  const body = modal.querySelector('.board-detail-body');
+  if (body) body.scrollTop = st.scrollTop;
+}
+
+// Returns true if it actually re-rendered (data changed since last render).
 async function _reloadDetail(id) {
-  if (_detailId !== id) return;
+  if (_detailId !== id) return false;
   let data;
-  try { data = await _fetchDetail(id); } catch (_) { return; }
-  if (_detailId !== id) return;
+  try { data = await _fetchDetail(id); } catch (_) { return false; }
+  if (_detailId !== id) return false;
   const modal = document.getElementById('board-detail-modal');
-  if (!modal) return;
+  if (!modal) return false;
+  const sig = _detailSignature(data);
+  if (sig === _detailSig) return false;   // nothing visible changed → don't flicker
+  const st = _captureDetailState(modal);
+  _detailSig = sig;
   modal.innerHTML = _detailHtml(data);
-  modal.addEventListener('click', (e) => { if (e.target === modal) _closeDetail(); });
-  _bindDetailEvents(modal, data);
+  _bindDetailEvents(modal, data);          // backdrop-click listener stays on the persistent modal el
+  _restoreDetailState(modal, st);
+  return true;
 }
 
 // ---------------------------------------------------------------------------

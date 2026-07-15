@@ -54,7 +54,7 @@ DEFAULT_SETTINGS = {
     # DEFAULT_SETTINGS (routes/auth_routes.py set_settings), so an unknown key
     # would be silently dropped.
     "ticket_agents": {
-        "formulator": {"enabled": False, "name": "Formulierer",
+        "formulator": {"enabled": False, "name": "Formulator",
                        "system_prompt": "", "endpoint_id": "", "model": ""},
         "coder":      {"enabled": False, "name": "Coder",
                        "system_prompt": "", "endpoint_id": "", "model": "",

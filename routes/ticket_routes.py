@@ -344,7 +344,7 @@ def setup_ticket_routes(task_scheduler=None, upload_handler=None):
         try:
             t = _get_owned(db, ticket_id, user)
             if t.status != "New":
-                raise HTTPException(400, "Ein Ticket kann nur aus der Spalte 'New' an die KI übergeben werden.")
+                raise HTTPException(400, "A ticket can only be handed to the AI from the 'New' column.")
         finally:
             db.close()
 
@@ -352,15 +352,15 @@ def setup_ticket_routes(task_scheduler=None, upload_handler=None):
         # In-memory "busy" check — a stale persisted 'running' after a restart
         # must not lock the ticket out of re-assignment forever.
         if is_active(ticket_id):
-            raise HTTPException(409, "Dieses Ticket wird bereits von der KI bearbeitet.")
+            raise HTTPException(409, "This ticket is already being worked on by the AI.")
         missing = missing_config()
         if missing:
-            raise HTTPException(400, "Nicht alle KI-Agenten sind eingerichtet (Settings → Ticket AI Agents): "
+            raise HTTPException(400, "Not all AI agents are configured (Settings → Ticket AI Agents): "
                                      + ", ".join(missing))
         ok = await enroll_and_start(ticket_id, user, depth=0)
         if not ok:
             return JSONResponse(
-                {"ok": False, "error": "Zu viele aktive KI-Pipelines. Bitte kurz warten und erneut versuchen."},
+                {"ok": False, "error": "Too many active AI pipelines. Please wait a moment and try again."},
                 status_code=429,
             )
         return JSONResponse({"ok": True, "stage": "formulator"}, status_code=202)

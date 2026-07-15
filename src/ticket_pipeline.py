@@ -3,7 +3,7 @@
 Three role agents drive a ticket across the fixed columns
 ``New -> Ready -> Working -> Reviewable -> Done``:
 
-- **Formulierer** rewrites a raw New ticket into a clear, implementation-ready
+- **Formulator** rewrites a raw New ticket into a clear, implementation-ready
   spec (keeping the core task identical) and the ticket advances to Ready.
 - **Coder** implements the spec inside a bound *workspace* directory using the
   file/shell tools, claiming the ticket into Working, then advancing it to
@@ -50,7 +50,7 @@ _STAGE_MAX_ROUNDS = {"formulator": 20, "coder": 40, "reviewer": 25}
 # refine, never subvert, the role.
 CORE_PREAMBLE = {
     "formulator": (
-        "You are the Formulierer in an automated ticket pipeline. Rewrite the ticket below into a "
+        "You are the Formulator in an automated ticket pipeline. Rewrite the ticket below into a "
         "clear, unambiguous, implementation-ready specification for an AI coder. "
         "KEEP THE CORE TASK IDENTICAL — only make it clearer and more precise. Do NOT add scope, "
         "remove scope, or invent new requirements. Prefer short, concrete bullet points and explicit "
@@ -66,24 +66,31 @@ CORE_PREAMBLE = {
         "(what you changed, what you verified)."
     ),
     "reviewer": (
-        "You are the Reviewer in an automated ticket pipeline. Verify that EXACTLY the specification "
-        "below was implemented in the workspace, and hunt for bugs. You must NOT add or implement any "
-        "functionality — you only inspect, run, and test (use read/grep/bash/python; you have no write "
-        "tools). If you find good EXTRA feature ideas that are OUT OF SCOPE, list them — they become "
-        "separate tickets. Do NOT move the ticket or change its status.\n"
-        "End your reply with, on their own lines:\n"
-        "VERDICT: PASS   (spec fully & correctly implemented)\n"
-        "   or  VERDICT: FAIL   (spec not met / bugs found)\n"
-        "   or  VERDICT: CHANGES (close, but needs fixes)\n"
-        "and one 'EXTRA: <short title>' line per proposed out-of-scope idea (omit if none)."
+        "You are the Reviewer in an automated ticket pipeline. Check whether EXACTLY the specification "
+        "below was implemented in the workspace. You may inspect and run the code (read/grep/bash/python) "
+        "but you have NO write tools and must NOT add or change functionality. Keep your notes short.\n"
+        "Your reply MUST END with a line that is exactly one of these three:\n"
+        "VERDICT: PASS\n"
+        "VERDICT: FAIL\n"
+        "VERDICT: CHANGES\n"
+        "PASS = spec fully and correctly implemented; FAIL = not met / bugs found; CHANGES = close but needs fixes. "
+        "You may also add one 'EXTRA: <short title>' line per good OUT-OF-SCOPE idea (they become separate tickets). "
+        "Do NOT move the ticket or change its status — the system does that."
     ),
 }
 
 # Per-role tool allowlists (exact set exposed to the model). The coder set is
 # assembled at runtime from TASK_DEFAULT_SHELL_TOOLS. The reviewer can run tests
 # (bash/python) but deliberately has NO write_file/edit_file.
-_FORMULATOR_TOOLS: Set[str] = {"manage_tickets", "read_file", "grep", "glob", "ls", "get_workspace"}
-_REVIEWER_TOOLS: Set[str] = {"manage_tickets", "bash", "python", "read_file", "grep", "glob", "ls", "get_workspace"}
+#
+# NOTE: no ``manage_tickets`` here. The pipeline is harness-authoritative — this
+# module owns every column transition and creates follow-up tickets from the
+# reviewer's ``EXTRA:`` lines. Exposing (let alone forcing) manage_tickets makes
+# a small local model try to move the ticket itself — which fights the harness
+# and, in fenced-tool mode, makes the reviewer emit a tool call instead of its
+# ``VERDICT`` text (an empty response that stalls the pipeline).
+_FORMULATOR_TOOLS: Set[str] = {"read_file", "grep", "glob", "ls", "get_workspace"}
+_REVIEWER_TOOLS: Set[str] = {"bash", "python", "read_file", "grep", "glob", "ls", "get_workspace"}
 
 
 # ── Concurrency / idempotency (mirror TaskScheduler) ────────────────────────
@@ -283,7 +290,7 @@ def _compute_tools(stage: str) -> Tuple[Set[str], Set[str]]:
     from src.task_scheduler import TASK_DEFAULT_SHELL_TOOLS
 
     if stage == "coder":
-        allow = set(TASK_DEFAULT_SHELL_TOOLS) | {"manage_tickets"}
+        allow = set(TASK_DEFAULT_SHELL_TOOLS)
     elif stage == "reviewer":
         allow = set(_REVIEWER_TOOLS)
     else:
@@ -325,7 +332,10 @@ async def _run_agent(
             owner=owner,
             disabled_tools=disabled or None,
             relevant_tools=relevant,
-            forced_tools={"manage_tickets"},
+            # No forced tool: the harness (not the model) moves the ticket and
+            # creates follow-ups. Forcing a tool here made the reviewer emit an
+            # empty response instead of its VERDICT text.
+            forced_tools=None,
             workspace=workspace,
             max_rounds=max_rounds,
             workload="background",
@@ -391,6 +401,16 @@ def _short(text: str, max_lines: int = 6, max_chars: int = 600) -> str:
 _VERDICT_RE = re.compile(r"^\s*verdict\s*[:\-]\s*(pass|fail|changes)", re.I | re.M)
 _EXTRA_RE = re.compile(r"^\s*extra\s*[:\-]\s*(.+?)\s*$", re.I | re.M)
 
+# Markers of a non-answer: _run_agent's placeholder, or the LLM core's canned
+# "empty response" string that a model returns when it produces no text at all.
+_EMPTY_MARKERS = ("(no output)", "the model returned an empty response")
+
+
+def _looks_empty(text: str) -> bool:
+    """True if the model produced no usable content (blank or a canned error)."""
+    t = (text or "").strip().lower()
+    return (not t) or any(t.startswith(m) for m in _EMPTY_MARKERS)
+
 
 def _parse_verdict(text: str) -> Tuple[str, List[str]]:
     matches = _VERDICT_RE.findall(text or "")
@@ -404,6 +424,48 @@ def _parse_verdict(text: str) -> Tuple[str, List[str]]:
             seen.add(k)
             uniq.append(e)
     return verdict, uniq[:5]
+
+
+_VERDICT_WORD_RE = re.compile(r"\b(pass|fail|changes)\b", re.I)
+
+
+async def _extract_verdict(ticket_id: str, owner: Optional[str], review_text: str) -> Optional[str]:
+    """Second-chance verdict: ask the reviewer model to classify its own review.
+
+    Small local models often review correctly but forget the required
+    ``VERDICT:`` line (or return only a tool call). Rather than read that as
+    CHANGES and loop the coder, ask once — tersely — for a single-word verdict.
+    Returns 'PASS'|'FAIL'|'CHANGES' or None if the model still gives nothing.
+    """
+    resolved = _resolve_stage("reviewer", owner)
+    if not resolved:
+        return None
+    chat_url, model, headers = resolved
+    snap = _ticket_snapshot(ticket_id, owner) or {}
+    spec = (snap.get("description") or "").strip()
+    review = (review_text or "").strip()
+    if _looks_empty(review):
+        review = "(the reviewer produced no written notes)"
+    prompt = (
+        "Grade whether a coding task was correctly implemented.\n\n"
+        f"SPECIFICATION:\n{spec[:1500]}\n\n"
+        f"REVIEWER NOTES:\n{review[:1500]}\n\n"
+        "Answer with EXACTLY ONE WORD on a single line — one of: PASS, FAIL, CHANGES.\n"
+        "PASS = spec fully and correctly implemented. FAIL = not implemented or broken. "
+        "CHANGES = mostly done but needs fixes. Output only the word."
+    )
+    try:
+        from src.task_endpoint import task_llm_call_async
+        out = await task_llm_call_async(
+            messages=[{"role": "user", "content": prompt}],
+            fallback_url=chat_url, fallback_model=model, fallback_headers=headers,
+            owner=owner or None, timeout=30,
+        ) or ""
+    except Exception as e:
+        logger.warning("ticket_pipeline: verdict extraction failed: %s", e)
+        return None
+    m = _VERDICT_WORD_RE.search(out or "")
+    return m.group(1).upper() if m else None
 
 
 # ── Stage resolution ─────────────────────────────────────────────────────────
@@ -438,7 +500,7 @@ def _create_child_ticket(owner: Optional[str], title: str, root_id: str, depth: 
             })
         t = Ticket(
             id=cid, owner=owner, title=title[:200] or "Follow-up",
-            description="Vom Reviewer als Zusatz-Idee vorgeschlagen (out of scope des Ursprungstickets).",
+            description="Proposed by the Reviewer as an extra idea (out of scope of the original ticket).",
             status="New", position=position, source="agent", pipeline_state=state,
         )
         db.add(t)
@@ -463,7 +525,7 @@ async def _run_stage(stage: str, ticket_id: str, owner: Optional[str], feedback:
 
     resolved = _resolve_stage(stage, owner)
     if not resolved:
-        raise RuntimeError(f"__misconfig__:Modell für '{name}' ist nicht konfiguriert oder deaktiviert.")
+        raise RuntimeError(f"__misconfig__:Model for '{name}' is not configured or is disabled.")
     chat_url, model, headers = resolved
 
     workspace = None
@@ -471,11 +533,11 @@ async def _run_stage(stage: str, ticket_id: str, owner: Optional[str], feedback:
         from src.tool_execution import vet_workspace
         workspace = vet_workspace(_coder_workspace())
         if not workspace:
-            raise RuntimeError("__misconfig__:Coder-Arbeitsverzeichnis (Workspace) ist nicht gesetzt oder ungültig.")
+            raise RuntimeError("__misconfig__:The Coder workspace directory is not set or is invalid.")
 
     snap = _ticket_snapshot(ticket_id, owner)
     if not snap:
-        raise RuntimeError("__misconfig__:Ticket nicht gefunden.")
+        raise RuntimeError("__misconfig__:Ticket not found.")
 
     system = CORE_PREAMBLE[stage] + ("\n\n" + cfg["system_prompt"].strip() if cfg.get("system_prompt") else "")
     user = _build_user_message(stage, snap, workspace, feedback)
@@ -512,12 +574,12 @@ async def _drive(ticket_id: str, owner: Optional[str]) -> None:
             msg = str(e)
             if msg == "__disabled__":
                 # Skip a deliberately disabled stage (advance to the next column).
-                _post_comment(ticket_id, "System", f"⏭️ Stufe '{name}' ist deaktiviert – übersprungen.")
+                _post_comment(ticket_id, "System", f"⏭️ Stage '{name}' is disabled – skipped.")
                 stage = _skip_stage(ticket_id, owner, stage)
                 feedback = None
                 continue
             if msg.startswith("__misconfig__:"):
-                _post_comment(ticket_id, "System", f"⚠️ {msg.split(':', 1)[1]} — Pipeline pausiert.")
+                _post_comment(ticket_id, "System", f"⚠️ {msg.split(':', 1)[1]} — pipeline paused.")
                 _update_state(ticket_id, owner, status="error")
                 return
             raise
@@ -527,20 +589,39 @@ async def _drive(ticket_id: str, owner: Optional[str]) -> None:
             spec = text.strip()
             if spec and spec != "(no output)":
                 _set_description(ticket_id, owner, spec, name)
-            _post_comment(ticket_id, name, "✎ Ticket neu formuliert (Kernaufgabe unverändert). → Ready\n" + _short(spec, max_lines=4))
+            _post_comment(ticket_id, name, "✎ Ticket reformulated (core task unchanged). → Ready\n" + _short(spec, max_lines=4))
             _move(ticket_id, owner, "Ready", name)
             feedback = None
             _update_state(ticket_id, owner, feedback=None)
             stage = "coder"
 
         elif stage == "coder":
-            _post_comment(ticket_id, name, "🛠️ Umsetzung im Workspace abgeschlossen. → Reviewable\n" + _short(text))
+            _post_comment(ticket_id, name, "🛠️ Implementation in the workspace complete. → Reviewable\n" + _short(text))
             _move(ticket_id, owner, "Reviewable", name)
             feedback = None
             _update_state(ticket_id, owner, feedback=None)
             stage = "reviewer"
 
         elif stage == "reviewer":
+            # If the reviewer didn't emit a VERDICT line, give it one terse
+            # second chance to classify (small models often forget the format).
+            # Only if THAT also fails do we park — never loop the coder on a
+            # reviewer that simply can't produce a verdict.
+            if not _VERDICT_RE.search(text or ""):
+                extracted = await _extract_verdict(ticket_id, owner, text)
+                if extracted:
+                    base = "" if _looks_empty(text) else text.strip() + "\n\n"
+                    text = base + "VERDICT: " + extracted
+                else:
+                    _post_comment(
+                        ticket_id, name,
+                        "⚠️ The reviewer model did not return a usable VERDICT. Pipeline paused in Reviewable.\n"
+                        "Tip: pick a more reliable/larger model for the reviewer (e.g. a qwen3 model), "
+                        "or increase num_ctx on the Ollama server.",
+                    )
+                    _update_state(ticket_id, owner, status="error", stage=None)
+                    stage = None
+                    continue
             verdict, extras = _parse_verdict(text)
             root_id = state.get("root") or ticket_id
             depth = int(state.get("depth") or 0)
@@ -548,25 +629,25 @@ async def _drive(ticket_id: str, owner: Optional[str]) -> None:
             for extra in extras:
                 cid, enrolled = _create_child_ticket(owner, extra, root_id, depth + 1)
                 if enrolled:
-                    _post_comment(ticket_id, name, f"➕ Zusatz-Idee → neues Ticket in New (läuft automatisch): {extra}")
+                    _post_comment(ticket_id, name, f"➕ Extra idea → new ticket in New (runs automatically): {extra}")
                     _spawn(_run_pipeline(cid, owner))
                 else:
-                    _post_comment(ticket_id, name, f"➕ Zusatz-Idee → neues Ticket in New (max. Tiefe erreicht, manuell zuweisen): {extra}")
+                    _post_comment(ticket_id, name, f"➕ Extra idea → new ticket in New (max depth reached, assign manually): {extra}")
 
             if verdict == "PASS":
-                _post_comment(ticket_id, name, "✅ Review bestanden – Spezifikation erfüllt. → Done\n" + _short(text, max_lines=4))
+                _post_comment(ticket_id, name, "✅ Review passed – specification met. → Done\n" + _short(text, max_lines=4))
                 _move(ticket_id, owner, "Done", name)
                 _update_state(ticket_id, owner, status="done", stage=None)
                 stage = None
             else:
                 retries = int(state.get("coder_retries") or 0)
                 if retries >= MAX_CODER_RETRIES:
-                    _post_comment(ticket_id, name, f"🚧 Review '{verdict}' nach {retries} Nachbesserungen – bitte manuell prüfen. (bleibt in Reviewable)\n" + _short(text, max_lines=4))
+                    _post_comment(ticket_id, name, f"🚧 Review '{verdict}' after {retries} revisions – please check manually. (stays in Reviewable)\n" + _short(text, max_lines=4))
                     _update_state(ticket_id, owner, status="error")
                     stage = None
                 else:
                     feedback = _short(text, max_lines=8, max_chars=1000)
-                    _post_comment(ticket_id, name, f"🔁 Review '{verdict}' – zurück an den Coder (Versuch {retries + 1}/{MAX_CODER_RETRIES}). → Ready\n" + feedback)
+                    _post_comment(ticket_id, name, f"🔁 Review '{verdict}' – back to the Coder (attempt {retries + 1}/{MAX_CODER_RETRIES}). → Ready\n" + feedback)
                     _move(ticket_id, owner, "Ready", name)
                     state = _update_state(ticket_id, owner, coder_retries=retries + 1, feedback=feedback)
                     stage = "coder"
@@ -602,7 +683,7 @@ async def _run_pipeline(ticket_id: str, owner: Optional[str]) -> None:
         await _drive(ticket_id, owner)
     except Exception as e:
         logger.exception("ticket_pipeline: unhandled error for %s", ticket_id)
-        _post_comment(ticket_id, "System", f"⚠️ Pipeline-Fehler: {str(e)[:200]} — pausiert.")
+        _post_comment(ticket_id, "System", f"⚠️ Pipeline error: {str(e)[:200]} — paused.")
         _update_state(ticket_id, owner, status="error")
     finally:
         async with _active_lock:

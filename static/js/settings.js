@@ -41,6 +41,7 @@ function initTabs() {
       document.body.classList.toggle('settings-appearance-open', tab === 'appearance');
       syncAppearanceOpacity(tab === 'appearance');
       if (tab === 'ai') refreshAiModelEndpoints();
+      if (tab === 'ticket-agents') refreshAiModelEndpoints();
     });
   });
 }
@@ -2315,6 +2316,107 @@ function initAccount() {
   }
 }
 
+/* ── Ticket AI Agents (Kanban "Assign to AI" pipeline) ── */
+async function initTicketAgents() {
+  const root = el('settings-modal');
+  if (!root || !root.querySelector('[data-settings-panel="ticket-agents"]')) return;
+  const STAGES = ['formulator', 'coder', 'reviewer'];
+  const msg = el('set-ta-msg');
+  let _endpoints = [];
+
+  function ctrls(stage) {
+    return {
+      enabled: el('set-ta-' + stage + '-enabled'),
+      name: el('set-ta-' + stage + '-name'),
+      ep: el('set-ta-' + stage + '-ep'),
+      model: el('set-ta-' + stage + '-model'),
+      prompt: el('set-ta-' + stage + '-prompt'),
+      workspace: stage === 'coder' ? el('set-ta-coder-workspace') : null,
+    };
+  }
+
+  function fillModels(selectEl, epId, selected) {
+    const ep = _endpoints.find(function(e) { return e.id === epId; });
+    _fillModelSelect(selectEl, ep ? ep.models : [], selected, false);
+  }
+
+  function collect() {
+    const out = {};
+    STAGES.forEach(function(stage) {
+      const c = ctrls(stage);
+      const cfg = {
+        enabled: !!(c.enabled && c.enabled.checked),
+        name: (c.name && c.name.value.trim()) || '',
+        system_prompt: (c.prompt && c.prompt.value) || '',
+        endpoint_id: (c.ep && c.ep.value) || '',
+        model: (c.model && c.model.value) || '',
+      };
+      if (stage === 'coder') cfg.workspace = (c.workspace && c.workspace.value.trim()) || '';
+      out[stage] = cfg;
+    });
+    return out;
+  }
+
+  async function save() {
+    try {
+      await fetch('/api/auth/settings', {
+        method: 'POST', credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ticket_agents: collect() }),
+      });
+      if (msg) {
+        msg.textContent = 'Saved'; msg.style.color = 'var(--fg)';
+        setTimeout(function() { if (msg) msg.textContent = ''; }, 2000);
+      }
+    } catch (e) {
+      if (msg) { msg.textContent = 'Save failed'; msg.style.color = 'var(--red)'; }
+    }
+  }
+
+  try { _endpoints = await _fetchModelEndpoints(); }
+  catch (e) { console.warn('[settings] ticket-agents endpoints failed', e); }
+  STAGES.forEach(function(stage) {
+    const c = ctrls(stage);
+    _fillEndpointSelect(c.ep, _endpoints, c.ep ? c.ep.value : undefined, false);
+  });
+
+  let cfgAll = {};
+  try {
+    const res = await fetch('/api/auth/settings', { credentials: 'same-origin' });
+    const settings = await res.json();
+    cfgAll = (settings && settings.ticket_agents) || {};
+  } catch (e) { console.warn('[settings] ticket-agents load failed', e); }
+
+  STAGES.forEach(function(stage) {
+    const c = ctrls(stage);
+    const cfg = cfgAll[stage] || {};
+    if (c.enabled) c.enabled.checked = !!cfg.enabled;
+    if (c.name) c.name.value = cfg.name || '';
+    if (c.prompt) c.prompt.value = cfg.system_prompt || '';
+    if (c.ep && cfg.endpoint_id) c.ep.value = cfg.endpoint_id;
+    fillModels(c.model, c.ep ? c.ep.value : '', cfg.model || '');
+    if (c.workspace) c.workspace.value = cfg.workspace || '';
+
+    if (c.ep) c.ep.addEventListener('change', function() { fillModels(c.model, c.ep.value, ''); save(); });
+    if (c.model) c.model.addEventListener('change', save);
+    if (c.enabled) c.enabled.addEventListener('change', save);
+    if (c.name) c.name.addEventListener('change', save);
+    if (c.prompt) c.prompt.addEventListener('change', save);
+    if (c.workspace) c.workspace.addEventListener('change', save);
+  });
+
+  _registerAiEndpointRefresh(function(endpoints) {
+    _endpoints = endpoints;
+    STAGES.forEach(function(stage) {
+      const c = ctrls(stage);
+      const prevEp = c.ep ? c.ep.value : '';
+      const prevModel = c.model ? c.model.value : '';
+      _fillEndpointSelect(c.ep, _endpoints, prevEp, false);
+      fillModels(c.model, c.ep ? c.ep.value : '', prevModel);
+    });
+  });
+}
+
 function initAll() {
   modalEl = el('settings-modal');
   initTabs();
@@ -2342,6 +2444,7 @@ function initAll() {
   initEmailAccountsSettings();
   initReminderSettings();
   initUnifiedIntegrations();
+  initTicketAgents();
 }
 
 function notifyIntegrationsChanged() {
