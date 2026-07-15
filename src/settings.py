@@ -44,6 +44,24 @@ DEFAULT_SETTINGS = {
     "vision_enabled": True,
     # Ordered fallback chain for the Vision model (image analysis, OCR, tagging).
     "vision_model_fallbacks": [],
+    # Kanban "Assign to AI" pipeline: three role agents (Formulierer / Coder /
+    # Reviewer) that drive a ticket New->Ready->Working->Reviewable->Done.
+    # Each stage carries its own model (endpoint_id + model), an editable extra
+    # system prompt (appended to a fixed, non-editable core-task preamble), and
+    # an enabled flag. The Coder additionally binds to a workspace directory it
+    # edits/tests in. Consumed by src/ticket_pipeline.py. NOTE: this key MUST
+    # live here — POST /api/auth/settings only persists keys present in
+    # DEFAULT_SETTINGS (routes/auth_routes.py set_settings), so an unknown key
+    # would be silently dropped.
+    "ticket_agents": {
+        "formulator": {"enabled": False, "name": "Formulierer",
+                       "system_prompt": "", "endpoint_id": "", "model": ""},
+        "coder":      {"enabled": False, "name": "Coder",
+                       "system_prompt": "", "endpoint_id": "", "model": "",
+                       "workspace": ""},
+        "reviewer":   {"enabled": False, "name": "Reviewer",
+                       "system_prompt": "", "endpoint_id": "", "model": ""},
+    },
     # Public base URL used to build clickable deep-links in outgoing alerts
     # (e.g., urgency alert email). Example: "https://chat.example.com"
     "app_public_url": "",

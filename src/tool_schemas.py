@@ -615,6 +615,32 @@ FUNCTION_TOOL_SCHEMAS = [
     {
         "type": "function",
         "function": {
+            "name": "manage_tickets",
+            "description": "Manage Kanban board tickets: list, view, create, update, move, comment, delete. The board has five fixed columns in order: New, Ready, Working, Reviewable, Done. New tickets start in 'New'. Use list to see the whole board (grouped by column), view with a ticket id (8-char prefix is fine) for full detail including comments and history, create to add a ticket, move to change its column, comment to leave a note on it, and update to change title/description/priority/assignee. Every change is recorded in the ticket's history automatically.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string",
+                               "enum": ["list", "view", "create", "update", "move", "comment", "delete"],
+                               "description": "The action to perform"},
+                    "id": {"type": "string", "description": "Ticket id (for view/update/move/comment/delete); 8-char prefix is fine"},
+                    "title": {"type": "string", "description": "Ticket title (for create/update)"},
+                    "description": {"type": "string", "description": "Ticket description / body (for create/update)"},
+                    "status": {"type": "string",
+                               "enum": ["New", "Ready", "Working", "Reviewable", "Done"],
+                               "description": "Target column. For create: starting column (defaults to 'New'). For move: the column to move the ticket to. For list: filter to one column."},
+                    "priority": {"type": "string", "enum": ["low", "medium", "high"],
+                                 "description": "Optional priority (for create/update)"},
+                    "assignee": {"type": "string", "description": "Optional assignee name (for create/update)"},
+                    "comment": {"type": "string", "description": "Comment body (for action='comment')"}
+                },
+                "required": ["action"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "api_call",
             "description": "Call a registered API integration (RSS reader, git forge, bookmark manager, smart home, etc.). Check the system context for available integrations and their endpoints.",
             "parameters": {

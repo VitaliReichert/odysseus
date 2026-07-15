@@ -1072,6 +1072,30 @@ def _migrate_add_supports_tools_column():
             pass
 
 
+def _migrate_add_pipeline_state_column():
+    """Add pipeline_state column to tickets if it doesn't exist (AI pipeline)."""
+    import sqlite3
+    db_path = DATABASE_URL.replace("sqlite:///", "")
+    if not os.path.exists(db_path):
+        return
+    conn = None
+    try:
+        conn = sqlite3.connect(db_path)
+        cursor = conn.execute("PRAGMA table_info(tickets)")
+        columns = [row[1] for row in cursor.fetchall()]
+        if columns and "pipeline_state" not in columns:
+            conn.execute("ALTER TABLE tickets ADD COLUMN pipeline_state TEXT")
+            conn.commit()
+            logging.getLogger(__name__).info("Migrated: added 'pipeline_state' column to tickets")
+    except Exception as e:
+        logging.getLogger(__name__).warning(f"pipeline_state migration failed: {e}")
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 def _migrate_add_cached_models_column():
     """Add cached_models column to model_endpoints if it doesn't exist."""
     import sqlite3
@@ -1731,6 +1755,59 @@ class Note(TimestampMixin, Base):
     agent_session_id  = Column(String, nullable=True)
 
 
+# Allowed Kanban columns, in board order. Stored as a plain String on Ticket
+# (the codebase never uses SQLAlchemy Enum — validation lives in the route layer).
+TICKET_STATUSES = ["New", "Ready", "Working", "Reviewable", "Done"]
+
+
+class Ticket(TimestampMixin, Base):
+    """A Kanban board ticket that moves across the New/Ready/Working/Reviewable/Done columns."""
+    __tablename__ = "tickets"
+
+    id          = Column(String, primary_key=True, index=True)
+    owner       = Column(String, nullable=True, index=True)   # username, mirrors Note.owner (NOT an FK)
+    title       = Column(String, nullable=False, default="")
+    description = Column(Text, nullable=True)
+    status      = Column(String, default="New", index=True)   # one of TICKET_STATUSES
+    position    = Column(Integer, default=0)                   # sort order within the column
+    priority    = Column(String, nullable=True)               # "low" | "medium" | "high" | None
+    assignee    = Column(String, nullable=True)
+    labels      = Column(Text, nullable=True)                  # JSON string list of label strings
+    source      = Column(String, default="user")              # "user" or "agent"
+    session_id  = Column(String, nullable=True)
+    # Chat session spawned when an AI is asked to work a ticket (future use).
+    agent_session_id = Column(String, nullable=True)
+    # JSON blob driving the "Assign to AI" pipeline (src/ticket_pipeline.py):
+    # {enrolled, stage, depth, root, claim, status, coder_retries}. NULL = never
+    # assigned to the AI pipeline. Server-owned — the client never writes it.
+    pipeline_state = Column(Text, nullable=True)
+
+
+class TicketComment(TimestampMixin, Base):
+    """A comment on a ticket. Deleted automatically when the parent ticket is removed."""
+    __tablename__ = "ticket_comments"
+
+    id        = Column(String, primary_key=True, index=True)
+    ticket_id = Column(String, ForeignKey("tickets.id", ondelete="CASCADE"), nullable=False, index=True)
+    author    = Column(String, nullable=True)   # username or "agent"
+    body      = Column(Text, nullable=False)
+
+
+class TicketEvent(TimestampMixin, Base):
+    """An immutable history entry for a ticket (creation, moves, edits, comments)."""
+    __tablename__ = "ticket_events"
+
+    id         = Column(String, primary_key=True, index=True)
+    ticket_id  = Column(String, ForeignKey("tickets.id", ondelete="CASCADE"), nullable=False, index=True)
+    event_type = Column(String, nullable=False)   # created | moved | edited | commented | deleted
+    field      = Column(String, nullable=True)    # for "edited": which field changed
+    from_value = Column(Text, nullable=True)
+    to_value   = Column(Text, nullable=True)
+    actor      = Column(String, nullable=True)    # username or "agent"
+
+    __table_args__ = (Index('ix_ticket_events_ticket_time', 'ticket_id', 'created_at'),)
+
+
 class CalendarCal(TimestampMixin, Base):
     """A calendar (e.g. 'Personal', 'TimeTree')."""
     __tablename__ = "calendars"
@@ -1972,6 +2049,7 @@ def init_db():
     _migrate_encrypt_signatures()
     _migrate_encrypt_endpoint_keys()
     _migrate_backfill_task_folders()
+    _migrate_add_pipeline_state_column()
 
 
 def _migrate_backfill_task_folders():
