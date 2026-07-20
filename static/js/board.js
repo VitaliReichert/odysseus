@@ -24,6 +24,8 @@ const FS_CLASS = 'board-fullscreen';
 
 let _open = false;
 let _tickets = [];
+let _groups = [];        // ticket groups (projects) from the API
+let _groupFilter = null; // null = all, '' = ungrouped, otherwise a group name
 let _loading = false;
 let _dragId = null;
 let _detailId = null;
@@ -81,6 +83,7 @@ async function _fetchTickets() {
     if (!res.ok) { _tickets = []; return; }
     const data = await res.json();
     _tickets = data.tickets || data || [];
+    _groups = data.groups || [];
   } catch (e) {
     console.error('Failed to fetch tickets:', e);
     _tickets = [];
@@ -157,6 +160,23 @@ async function _assignAI(id) {
 async function _stopAI(id) {
   const res = await fetch(`${API_BASE}/api/tickets/${id}/stop-ai`, {
     method: 'POST', credentials: 'same-origin',
+  });
+  let data = {};
+  try { data = await res.json(); } catch (e) { /* empty body */ }
+  if (!res.ok) throw new Error(data.detail || data.error || ('HTTP ' + res.status));
+  return data;
+}
+
+async function _fetchWorkspaceInfo() {
+  const res = await fetch(`${API_BASE}/api/tickets/groups/workspace`, { credentials: 'same-origin' });
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  return await res.json();
+}
+
+async function _createGroup(payload) {
+  const res = await fetch(`${API_BASE}/api/tickets/groups`, {
+    method: 'POST', credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
   });
   let data = {};
   try { data = await res.json(); } catch (e) { /* empty body */ }
@@ -251,8 +271,11 @@ function _injectStyles() {
                     cursor: pointer; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
   .board-icon-btn:hover { background: var(--fg); color: var(--bg); }
   .board-head-tools { display: flex; align-items: center; gap: 7px; }
-  /* detail dialog */
+  /* detail dialog. Sized via class (not inline styles) so the fullscreen
+     enter/exit cycle can add/remove its inline overrides cleanly. */
+  .board-detail-content { width: min(620px, 94vw); max-height: 88vh; display: flex; flex-direction: column; }
   .board-detail-body { display: flex; flex-direction: column; gap: 12px; overflow-y: auto; max-height: 70vh; padding: 4px 2px; }
+  #board-detail-modal.${FS_CLASS} .board-detail-body { max-height: none; flex: 1; }
   .board-field { display: flex; flex-direction: column; gap: 4px; }
   .board-field label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; opacity: 0.6; }
   .board-input, .board-textarea, .board-select { width: 100%; box-sizing: border-box; font-family: inherit; font-size: 13px; padding: 7px 9px;
@@ -301,6 +324,19 @@ function _injectStyles() {
   .board-hist-row { font-size: 11.5px; opacity: 0.75; display: flex; gap: 6px; }
   .board-hist-dot { color: var(--accent, var(--red)); }
   .board-hist-time { margin-left: auto; opacity: 0.6; white-space: nowrap; }
+  /* "New group" dialog (replaces the old browser prompt()) */
+  .board-group-content { width: min(440px, 94vw); display: flex; flex-direction: column; }
+  .board-group-body { display: flex; flex-direction: column; gap: 12px; padding: 4px 2px; }
+  .board-group-hint { font-size: 11px; opacity: 0.55; line-height: 1.45; word-break: break-all; }
+  .board-group-error { font-size: 12px; color: var(--red); min-height: 15px; }
+  .board-folder-suggest { display: flex; flex-wrap: wrap; gap: 5px; max-height: 92px; overflow-y: auto; }
+  .board-folder-chip { font-size: 11px; padding: 2px 9px; border-radius: 10px; cursor: pointer; font-family: inherit;
+                       border: 1px solid color-mix(in srgb, var(--fg) 16%, transparent);
+                       background: color-mix(in srgb, var(--fg) 5%, transparent); color: var(--fg); }
+  .board-folder-chip:hover { border-color: var(--accent, #8b5cf6); color: var(--accent, #8b5cf6); }
+  .board-folder-chip.used { opacity: 0.45; }
+  .board-folder-chip.selected { border-color: var(--accent, #8b5cf6); color: var(--accent, #8b5cf6);
+                                background: color-mix(in srgb, var(--accent, #8b5cf6) 10%, transparent); }
   `;
   const style = document.createElement('style');
   style.id = 'board-styles';
@@ -359,6 +395,8 @@ export function openPanel() {
       </div>
       <div class="board-toolbar">
         <button class="board-btn primary" id="board-new-btn">+ New ticket</button>
+        <select class="board-select" id="board-group-filter" title="Filter by group"
+                style="width:auto;min-width:130px;font-size:12px;padding:5px 8px;"></select>
       </div>
       <div class="board-columns" id="board-columns"></div>
     </div>`;
@@ -381,6 +419,11 @@ export function openPanel() {
 
   document.getElementById('board-close-btn').addEventListener('click', () => closePanel());
   document.getElementById('board-new-btn').addEventListener('click', () => _openComposer('New'));
+  document.getElementById('board-group-filter').addEventListener('change', (e) => {
+    const v = e.target.value;
+    _groupFilter = v === '__all__' ? null : v;
+    _renderBoard();
+  });
   // Double-click the header (title bar) to toggle fullscreen — a familiar
   // desktop gesture and the discoverable counterpart to the top-edge drag.
   header.addEventListener('dblclick', (e) => {
@@ -440,8 +483,10 @@ const _FILL = {
   'border-radius': '0', margin: '0', transform: 'none',
 };
 
-function _enterFullscreen(content) {
-  const modal = document.getElementById(MODAL_ID);
+// Element-based variants so the detail dialog can reuse the exact same
+// fullscreen behavior as the board window (the board wrappers below pass
+// their own modal).
+function _enterFullscreenEl(modal, content) {
   if (!content || (modal && modal.classList.contains(FS_CLASS))) return;
   if (modal) {
     // Leaving fullscreen from a docked state is undefined — drop any dock first.
@@ -451,8 +496,7 @@ function _enterFullscreen(content) {
   for (const [k, v] of Object.entries(_FILL)) content.style.setProperty(k, v, 'important');
 }
 
-function _exitFullscreen(content, cx, cy) {
-  const modal = document.getElementById(MODAL_ID);
+function _exitFullscreenEl(modal, content, cx, cy) {
   if (!content || (modal && !modal.classList.contains(FS_CLASS))) return;
   if (modal) modal.classList.remove(FS_CLASS);
   for (const k of Object.keys(_FILL)) content.style.removeProperty(k);
@@ -465,6 +509,14 @@ function _exitFullscreen(content, cx, cy) {
   content.style.top = Math.max(8, py - 20) + 'px';
 }
 
+function _enterFullscreen(content) {
+  _enterFullscreenEl(document.getElementById(MODAL_ID), content);
+}
+
+function _exitFullscreen(content, cx, cy) {
+  _exitFullscreenEl(document.getElementById(MODAL_ID), content, cx, cy);
+}
+
 function _toggleFullscreen(content) {
   const modal = document.getElementById(MODAL_ID);
   if (modal && modal.classList.contains(FS_CLASS)) _exitFullscreen(content, null, null);
@@ -473,7 +525,15 @@ function _toggleFullscreen(content) {
 
 function _onKeydown(e) {
   if (e.key !== 'Escape') return;
-  if (_detailId) { _closeDetail(); return; }
+  if (_detailId) {
+    const dm = document.getElementById('board-detail-modal');
+    if (dm && dm.classList.contains(FS_CLASS)) {
+      _exitFullscreenEl(dm, dm.querySelector('.modal-content'), null, null);
+      return;
+    }
+    _closeDetail();
+    return;
+  }
   if (document.getElementById('board-composer-active')) { _cancelComposer(); return; }
   const modal = document.getElementById(MODAL_ID);
   if (modal && modal.classList.contains(FS_CLASS)) { _exitFullscreen(modal.querySelector('.modal-content'), null, null); return; }
@@ -508,13 +568,41 @@ function _renderLoading() {
   if (cols) cols.innerHTML = '<div class="board-empty" style="margin:auto">Loading…</div>';
 }
 
+// The group filter select lives in the (static) toolbar; its options follow
+// the group list, so refresh them on every board render.
+function _renderGroupFilter() {
+  const sel = document.getElementById('board-group-filter');
+  if (!sel) return;
+  const current = _groupFilter === null ? '__all__' : _groupFilter;
+  let html = `<option value="__all__">All groups</option><option value="">No group</option>`;
+  for (const g of _groups) {
+    html += `<option value="${_esc(g.name)}">${_esc(g.name)}</option>`;
+  }
+  sel.innerHTML = html;
+  sel.value = [...sel.options].some(o => o.value === current) ? current : '__all__';
+  if (sel.value === '__all__' && _groupFilter !== null) _groupFilter = null; // filtered group vanished
+}
+
+function _groupByName(name) {
+  const n = String(name || '').toLowerCase();
+  return n ? _groups.find(g => String(g.name || '').toLowerCase() === n) : null;
+}
+
+function _matchesGroupFilter(t) {
+  if (_groupFilter === null) return true;
+  if (_groupFilter === '') return !t.group;
+  return String(t.group || '').toLowerCase() === _groupFilter.toLowerCase();
+}
+
 function _renderBoard() {
   const cols = document.getElementById('board-columns');
   if (!cols) return;
+  _renderGroupFilter();
   _boardSig = _boardSignature();
   const byStatus = {};
   STATUSES.forEach(s => { byStatus[s] = []; });
   for (const t of _tickets) {
+    if (!_matchesGroupFilter(t)) continue;
     const s = STATUSES.includes(t.status) ? t.status : 'New';
     byStatus[s].push(t);
   }
@@ -575,7 +663,7 @@ function _detailSignature(t) {
   const comments = (t && t.comments) || [];
   const last = comments.length ? comments[comments.length - 1] : null;
   return JSON.stringify({
-    st: t.status, pr: t.priority || '', as: t.assignee || '',
+    st: t.status, pr: t.priority || '', as: t.assignee || '', gr: t.group || '',
     ti: t.title || '', de: t.description || '',
     n: comments.length, lc: last ? (last.id || last.created_at || '') : '',
     ps: ps ? [ps.status || '', ps.stage || ''] : null,
@@ -597,7 +685,17 @@ function _isAiRunning(t) {
   return !!(ps && (ps.status === 'running' || ps.status === 'queued'));
 }
 
+// Colored group (project) chip. The hex + "26"/"59" alpha suffixes give a
+// subtle tinted background/border in the group's color on any theme.
+function _groupChipHtml(name) {
+  if (!name) return '';
+  const g = _groupByName(name);
+  const c = (g && g.color) || '#8b5cf6';
+  return `<span class="board-chip board-chip-group" style="color:${_esc(c)};border-color:${_esc(c)}59;background:${_esc(c)}26">${_esc(name)}</span>`;
+}
+
 function _cardHtml(t) {
+  const grp = _groupChipHtml(t.group);
   const prio = t.priority ? `<span class="board-chip prio-${_esc(t.priority)}">${_esc(t.priority)}</span>` : '';
   const assignee = t.assignee ? `<span class="board-card-meta">@${_esc(t.assignee)}</span>` : '';
   const comments = (t.comment_count && t.comment_count > 0)
@@ -613,7 +711,7 @@ function _cardHtml(t) {
     <div class="board-card${running ? ' board-ai-running' : ''}" draggable="true" data-id="${_esc(t.id)}">
       <div class="board-card-title">${_esc(t.title || 'Untitled')}</div>
       ${desc}
-      <div class="board-card-foot">${prio}${assignee}${comments}${aiPill}${src}</div>
+      <div class="board-card-foot">${grp}${prio}${assignee}${comments}${aiPill}${src}</div>
     </div>`;
 }
 
@@ -735,11 +833,14 @@ function _cancelComposer() {
 
 async function _submitNewTicket(status, title) {
   _composerStatus = null;
-  const temp = { id: 'tmp_' + _uid(), title, status, position: 9999, source: 'user', comment_count: 0 };
+  // With an active group filter, a new ticket lands in that group — otherwise
+  // it would be invisible on the filtered board the moment it is created.
+  const group = _groupFilter || null;
+  const temp = { id: 'tmp_' + _uid(), title, status, group, position: 9999, source: 'user', comment_count: 0 };
   _tickets.push(temp);
   _renderBoard();
   try {
-    const created = await _createTicket({ title, status });
+    const created = await _createTicket(group ? { title, status, group } : { title, status });
     Object.assign(temp, created);
     _renderBoard();
   } catch (e) {
@@ -774,7 +875,12 @@ async function _openDetail(id) {
   document.body.appendChild(modal);
   _detailSig = _detailSignature(data);
 
-  modal.addEventListener('click', (e) => { if (e.target === modal) _closeDetail(); });
+  // Backdrop click closes — but only when the press STARTED on the backdrop.
+  // A header drag that ends over the backdrop fires a click whose target is
+  // the modal (common ancestor of down+up) and must not close the dialog.
+  let downOnBackdrop = false;
+  modal.addEventListener('mousedown', (e) => { downOnBackdrop = (e.target === modal); });
+  modal.addEventListener('click', (e) => { if (e.target === modal && downOnBackdrop) _closeDetail(); });
   _bindDetailEvents(modal, data);
 }
 
@@ -784,6 +890,152 @@ function _closeDetail() {
   _detailId = null;
   _detailSig = null;
   if (_aiPollTimer) { clearTimeout(_aiPollTimer); _aiPollTimer = null; }
+}
+
+// ---------------------------------------------------------------------------
+// "New group" dialog
+// ---------------------------------------------------------------------------
+
+// Mirrors slugify_folder() in routes/ticket_routes.py so the prefilled folder
+// matches what the backend would derive from the name anyway.
+function _slugifyFolder(name) {
+  return String(name || '').trim().toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^[-._]+|[-._]+$/g, '');
+}
+
+function _openNewGroupDialog(cbs) {
+  document.getElementById('board-group-modal')?.remove();
+  const overlay = document.createElement('div');
+  overlay.className = 'modal';
+  overlay.id = 'board-group-modal';
+  overlay.innerHTML = `
+    <div class="modal-content board-group-content">
+      <div class="modal-header">
+        <h4 style="margin:0;margin-right:auto;">New group</h4>
+        <button class="close-btn" id="bg-close">✖</button>
+      </div>
+      <div class="board-group-body">
+        <div class="board-field">
+          <label>Name</label>
+          <input class="board-input" id="bg-name" placeholder="e.g. Website relaunch" maxlength="100" autocomplete="off">
+        </div>
+        <div class="board-field">
+          <label>Workspace folder</label>
+          <input class="board-input" id="bg-folder" placeholder="derived from the name" spellcheck="false" autocomplete="off">
+          <div class="board-group-hint" id="bg-ws-hint">Leave empty to use the whole workspace.</div>
+        </div>
+        <div class="board-field" id="bg-suggest-wrap" style="display:none">
+          <label>Existing workspace folders</label>
+          <div class="board-folder-suggest" id="bg-suggest"></div>
+        </div>
+        <div class="board-group-error" id="bg-error"></div>
+        <div style="display:flex;gap:8px;justify-content:flex-end;">
+          <button class="board-btn" id="bg-cancel">Cancel</button>
+          <button class="board-btn primary" id="bg-create">Create group</button>
+        </div>
+      </div>
+    </div>`;
+  document.body.appendChild(overlay);
+
+  const nameInput = overlay.querySelector('#bg-name');
+  const folderInput = overlay.querySelector('#bg-folder');
+  const errorEl = overlay.querySelector('#bg-error');
+  const createBtn = overlay.querySelector('#bg-create');
+  let folderTouched = false;   // stop auto-slugging once the user edits the folder
+  let closed = false;
+
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    document.removeEventListener('keydown', onKey, true);
+    overlay.remove();
+  };
+  const cancel = () => { close(); if (cbs.onCancel) cbs.onCancel(); };
+  const onKey = (e) => {
+    if (!document.getElementById('board-group-modal')) return;
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); cancel(); }
+  };
+  document.addEventListener('keydown', onKey, true);
+
+  const markSelectedChip = () => {
+    const v = folderInput.value.trim();
+    overlay.querySelectorAll('.board-folder-chip').forEach(c =>
+      c.classList.toggle('selected', c.dataset.folder === v));
+  };
+
+  nameInput.addEventListener('input', () => {
+    if (!folderTouched) { folderInput.value = _slugifyFolder(nameInput.value); markSelectedChip(); }
+  });
+  folderInput.addEventListener('input', () => { folderTouched = true; markSelectedChip(); });
+
+  const create = async () => {
+    const name = nameInput.value.trim();
+    if (!name) { errorEl.textContent = 'A group name is required.'; nameInput.focus(); return; }
+    createBtn.disabled = true;
+    createBtn.textContent = 'Creating…';
+    errorEl.textContent = '';
+    try {
+      const g = await _createGroup({ name, folder: folderInput.value.trim() });
+      close();
+      if (cbs.onCreated) cbs.onCreated(g);
+    } catch (e) {
+      errorEl.textContent = e.message || 'Failed to create the group.';
+      createBtn.disabled = false;
+      createBtn.textContent = 'Create group';
+    }
+  };
+
+  overlay.querySelector('#bg-close').addEventListener('click', cancel);
+  overlay.querySelector('#bg-cancel').addEventListener('click', cancel);
+  createBtn.addEventListener('click', create);
+  [nameInput, folderInput].forEach(inp =>
+    inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); create(); } }));
+
+  // Backdrop click cancels — same press-started-on-backdrop guard as the
+  // detail dialog so a drag ending over the backdrop doesn't close it.
+  let downOnBackdrop = false;
+  overlay.addEventListener('mousedown', (e) => { downOnBackdrop = (e.target === overlay); });
+  overlay.addEventListener('click', (e) => { if (e.target === overlay && downOnBackdrop) cancel(); });
+
+  nameInput.focus();
+
+  // Workspace folder suggestions: what actually exists in the coder workspace
+  // (the Settings value, or what docker-compose mounted via
+  // ODYSSEUS_TICKET_WORKSPACE). Purely additive — the dialog works without it.
+  _fetchWorkspaceInfo().then((info) => {
+    if (closed) return;
+    const hintEl = overlay.querySelector('#bg-ws-hint');
+    if (info.workspace && hintEl) {
+      const src = info.source === 'env' ? ' (mounted via ENV)' : '';
+      hintEl.textContent = `Subfolder of ${info.workspace}${src}. Leave empty to use the whole workspace.`;
+    }
+    const folders = info.folders || [];
+    if (!folders.length) return;
+    const usedBy = {};
+    for (const g of _groups) { if (g.folder) usedBy[g.folder] = g.name; }
+    const wrap = overlay.querySelector('#bg-suggest-wrap');
+    const box = overlay.querySelector('#bg-suggest');
+    box.innerHTML = folders.map(f => {
+      const used = usedBy[f];
+      const title = used ? `Already used by group “${used}”` : `Use folder “${f}”`;
+      return `<button type="button" class="board-folder-chip${used ? ' used' : ''}" data-folder="${_esc(f)}" title="${_esc(title)}">${_esc(f)}</button>`;
+    }).join('');
+    box.querySelectorAll('.board-folder-chip').forEach(chip => {
+      chip.addEventListener('click', () => {
+        folderInput.value = chip.dataset.folder;
+        folderTouched = true;
+        markSelectedChip();
+        // A folder often IS the project name — prefill an empty name from it.
+        if (!nameInput.value.trim()) {
+          const base = chip.dataset.folder.split('/').pop();
+          nameInput.value = base.charAt(0).toUpperCase() + base.slice(1);
+        }
+      });
+    });
+    wrap.style.display = '';
+    markSelectedChip();
+  }).catch(() => { /* suggestions are optional */ });
 }
 
 function _aiSectionHtml(t) {
@@ -827,10 +1079,16 @@ function _detailHtml(t) {
     `<option value="${p}"${(t.priority || '') === p ? ' selected' : ''}>${p ? p : '—'}</option>`).join('');
   const statusOpts = STATUSES.map(s =>
     `<option value="${s}"${t.status === s ? ' selected' : ''}>${s}</option>`).join('');
+  const knownGroups = _groups.map(g => g.name);
+  if (t.group && !knownGroups.some(n => n.toLowerCase() === t.group.toLowerCase())) knownGroups.push(t.group);
+  const groupOpts = ['<option value="">—</option>']
+    .concat(knownGroups.map(n =>
+      `<option value="${_esc(n)}"${(t.group || '').toLowerCase() === n.toLowerCase() ? ' selected' : ''}>${_esc(n)}</option>`))
+    .concat(['<option value="__new__">+ New group…</option>']).join('');
   const comments = (t.comments || []).map(_commentHtml).join('') || '<div class="board-empty" style="text-align:left">No comments yet</div>';
   const history = (t.history || []).map(_historyHtml).join('') || '<div class="board-empty" style="text-align:left">No history</div>';
   return `
-    <div class="modal-content" style="width:min(620px,94vw);max-height:88vh;display:flex;flex-direction:column;">
+    <div class="modal-content board-detail-content">
       <div class="modal-header">
         <h4>Ticket</h4>
         <span style="flex:1"></span>
@@ -848,6 +1106,8 @@ function _detailHtml(t) {
             <select class="board-select" id="bd-priority">${prioOpts}</select></div>
           <div class="board-field"><label>Assignee</label>
             <input class="board-input" id="bd-assignee" value="${_esc(t.assignee || '')}" placeholder="—"></div>
+          <div class="board-field"><label>Group</label>
+            <select class="board-select" id="bd-group" title="Project group — the AI pipeline works in this group's workspace folder">${groupOpts}</select></div>
         </div>
         <div class="board-field">
           <label>Description
@@ -929,6 +1189,28 @@ function _bindDetailEvents(modal, data) {
   const id = data.id;
   modal.querySelector('#board-detail-close').addEventListener('click', () => _closeDetail());
 
+  // Window chrome: the dialog drags, edge-docks and top-snaps to fullscreen
+  // exactly like the board window, via the same shared helper. Re-wired on
+  // every re-render because innerHTML replaces header + content.
+  const dContent = modal.querySelector('.modal-content');
+  const dHeader = modal.querySelector('.modal-header');
+  if (dContent && dHeader) {
+    makeWindowDraggable(modal, {
+      content: dContent,
+      header: dHeader,
+      fsClass: FS_CLASS,
+      enableFullscreen: true,
+      skipSelector: 'button, input, select, textarea, .close-btn, .board-btn, .board-icon-btn',
+      onEnterFullscreen: () => _enterFullscreenEl(modal, dContent),
+      onExitFullscreen: (cx, cy) => _exitFullscreenEl(modal, dContent, cx, cy),
+    });
+    dHeader.addEventListener('dblclick', (e) => {
+      if (e.target.closest('button, input, select, textarea')) return;
+      if (modal.classList.contains(FS_CLASS)) _exitFullscreenEl(modal, dContent, null, null);
+      else _enterFullscreenEl(modal, dContent);
+    });
+  }
+
   const descEditBtn = modal.querySelector('#bd-desc-edit');
   if (descEditBtn) {
     descEditBtn.addEventListener('click', () => {
@@ -958,12 +1240,43 @@ function _bindDetailEvents(modal, data) {
     } catch (_) { _toast('Failed to change column'); }
   });
 
+  // "+ New group…" in the group select opens a styled dialog (the old browser
+  // prompt() is blocked in some contexts, and its temp <option> did not
+  // survive the live-poll re-render). The dialog creates the group via
+  // POST /groups right away, so it exists server-side and persists.
+  const groupSel = modal.querySelector('#bd-group');
+  if (groupSel) {
+    groupSel.addEventListener('change', () => {
+      if (groupSel.value !== '__new__') return;
+      const prev = data.group || '';
+      _openNewGroupDialog({
+        onCancel: () => { groupSel.value = prev; },
+        onCreated: (g) => {
+          if (!_groups.some(x => String(x.name || '').toLowerCase() === g.name.toLowerCase())) {
+            _groups.push(g);
+            _groups.sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
+          }
+          let opt = [...groupSel.options].find(o => o.value.toLowerCase() === g.name.toLowerCase());
+          if (!opt) {
+            opt = document.createElement('option');
+            opt.value = g.name; opt.textContent = g.name;
+            groupSel.insertBefore(opt, groupSel.querySelector('option[value="__new__"]'));
+          }
+          groupSel.value = opt.value;
+          _renderGroupFilter();
+        },
+      });
+    });
+  }
+
   modal.querySelector('#bd-save').addEventListener('click', async () => {
+    const gv = groupSel ? groupSel.value : '';
     const patch = {
       title: modal.querySelector('#bd-title').value.trim() || 'Untitled',
       description: modal.querySelector('#bd-description').value,
       priority: modal.querySelector('#bd-priority').value || null,
       assignee: modal.querySelector('#bd-assignee').value.trim() || null,
+      group: gv === '__new__' ? (data.group || '') : gv,
     };
     try {
       await _updateTicket(id, patch);
@@ -1084,12 +1397,16 @@ const LIVE_POLL_MS = 5000;
 
 // Compact signature of everything a board card displays.
 function _boardSignature() {
-  return JSON.stringify(_tickets.map(t => {
-    const ps = _pipelineState(t);
-    return [t.id, t.status, t.position || 0, t.title || '', t.priority || '',
-            t.assignee || '', String(t.description || '').slice(0, 200),
-            ps ? [ps.status || '', ps.stage || ''] : null];
-  }));
+  return JSON.stringify([
+    _groupFilter,
+    _groups.map(g => [g.name, g.color || '']),
+    _tickets.map(t => {
+      const ps = _pipelineState(t);
+      return [t.id, t.status, t.position || 0, t.title || '', t.priority || '',
+              t.assignee || '', t.group || '', String(t.description || '').slice(0, 200),
+              ps ? [ps.status || '', ps.stage || ''] : null];
+    }),
+  ]);
 }
 
 function _scheduleLivePoll() {
@@ -1124,6 +1441,7 @@ function _captureDetailState(modal) {
   const cInput = modal.querySelector('#bd-comment-input');
   const dInput = modal.querySelector('#bd-description');
   const body = modal.querySelector('.board-detail-body');
+  const content = modal.querySelector('.modal-content');
   return {
     comment: cInput ? cInput.value : '',
     commentFocused: !!(cInput && active === cInput),
@@ -1131,11 +1449,27 @@ function _captureDetailState(modal) {
     descEditing: !!(dInput && dInput.style.display !== 'none'),
     descFocused: !!(dInput && active === dInput),
     scrollTop: body ? body.scrollTop : 0,
+    // Dragged/resized window position lives as inline styles on the content
+    // element, which innerHTML replaces — carry it across the re-render.
+    win: content ? {
+      position: content.style.position, left: content.style.left, top: content.style.top,
+      transform: content.style.transform, margin: content.style.margin,
+      width: content.style.width, height: content.style.height,
+    } : null,
   };
 }
 
 function _restoreDetailState(modal, st) {
   if (!st) return;
+  const content = modal.querySelector('.modal-content');
+  if (content) {
+    if (modal.classList.contains(FS_CLASS)) {
+      // FS class survives on the persistent modal el; re-apply the fill styles.
+      for (const [k, v] of Object.entries(_FILL)) content.style.setProperty(k, v, 'important');
+    } else if (st.win && st.win.position === 'fixed') {
+      for (const [k, v] of Object.entries(st.win)) { if (v) content.style[k] = v; }
+    }
+  }
   const cInput = modal.querySelector('#bd-comment-input');
   if (cInput && st.comment) cInput.value = st.comment;
   const dInput = modal.querySelector('#bd-description');

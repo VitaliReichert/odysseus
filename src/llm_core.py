@@ -1,6 +1,7 @@
 # src/llm_core.py
 import httpx
 import asyncio
+import base64
 import time
 import json
 import logging
@@ -1297,6 +1298,28 @@ def _normalize_mistral_content(content):
     return "".join(text_parts), "".join(thinking_parts)
 
 
+# The only media types Anthropic accepts for base64 image sources.
+_ANTHROPIC_IMAGE_MEDIA_TYPES = {"image/jpeg", "image/png", "image/gif", "image/webp"}
+_IMAGE_MEDIA_TYPE_ALIASES = {"image/jpg": "image/jpeg", "image/pjpeg": "image/jpeg"}
+
+
+def _sniff_image_media_type(b64_data):
+    """Detect the media type from the image's magic bytes, or None."""
+    try:
+        head = base64.b64decode(b64_data.strip()[:32])
+    except Exception:
+        return None
+    if head.startswith(b"\x89PNG"):
+        return "image/png"
+    if head.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if head.startswith(b"GIF8"):
+        return "image/gif"
+    if head.startswith(b"RIFF") and head[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
 def _convert_openai_content_to_anthropic(content):
     """Convert OpenAI multimodal content blocks to Anthropic format.
 
@@ -1319,6 +1342,15 @@ def _convert_openai_content_to_anthropic(content):
                     media_type = header.split(";")[0].replace("data:", "")
                 except (ValueError, IndexError):
                     continue
+                # Data URIs built from file extensions can carry types
+                # Anthropic rejects ("image/jpg") or that don't match the
+                # actual bytes (a PNG saved as .jpg): trust the magic bytes
+                # first, then alias-map the declared type.
+                media_type = media_type.strip().lower()
+                media_type = (
+                    _sniff_image_media_type(b64_data)
+                    or _IMAGE_MEDIA_TYPE_ALIASES.get(media_type, media_type)
+                )
                 converted.append({
                     "type": "image",
                     "source": {

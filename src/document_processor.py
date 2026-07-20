@@ -444,6 +444,8 @@ def build_user_content(
                 # so fall back to the resolved MIME subtype rather than emitting
                 # an invalid "data:image/;base64," with an empty subtype.
                 image_format = ext[1:] or (mime.split("/", 1)[1] if mime.startswith("image/") else "png")
+                # "image/jpg" is not a valid MIME type and Anthropic rejects it.
+                image_format = {"jpg": "jpeg", "jfif": "jpeg", "pjpeg": "jpeg"}.get(image_format, image_format)
                 content.append({
                     "type": "image_url",
                     "image_url": {"url": f"data:image/{image_format};base64,{encoded_string}"},

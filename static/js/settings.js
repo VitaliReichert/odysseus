@@ -2405,6 +2405,30 @@ async function initTicketAgents() {
     if (c.workspace) c.workspace.addEventListener('change', save);
   });
 
+  // Suggest the ENV-mounted workspace (ODYSSEUS_TICKET_WORKSPACE, the
+  // docker-compose bind mount) for the coder: placeholder + one-click "Use".
+  try {
+    const res = await fetch('/api/tickets/groups/workspace', { credentials: 'same-origin' });
+    if (res.ok) {
+      const info = await res.json();
+      const ws = ctrls('coder').workspace;
+      if (ws && info.env_workspace) {
+        ws.placeholder = info.env_workspace + ' (ENV default)';
+        const row = el('set-ta-coder-workspace-hint-row');
+        const envEl = el('set-ta-coder-workspace-env');
+        const useBtn = el('set-ta-coder-workspace-use');
+        if (row && envEl && useBtn) {
+          envEl.textContent = info.env_workspace;
+          row.style.display = '';
+          useBtn.addEventListener('click', function() {
+            ws.value = info.env_workspace;
+            save();
+          });
+        }
+      }
+    }
+  } catch (e) { /* suggestion only — the field works without it */ }
+
   _registerAiEndpointRefresh(function(endpoints) {
     _endpoints = endpoints;
     STAGES.forEach(function(stage) {

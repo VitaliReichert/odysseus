@@ -176,6 +176,37 @@ def _coder_workspace() -> str:
     return ws or (os.environ.get("ODYSSEUS_TICKET_WORKSPACE") or "").strip()
 
 
+def _group_workspace(base: str, owner: Optional[str], group_name: str) -> Optional[str]:
+    """Resolve a grouped ticket's workspace: the group's subfolder under ``base``.
+
+    A group with no folder (or a dangling group reference) means the whole
+    workspace. The subfolder is created on first use — that IS the flow for a
+    fresh project — but only after confining the resolved path to ``base``, so
+    a malicious/broken folder value can never grant access outside it.
+    Returns None when the folder escapes the workspace or can't be used.
+    """
+    from core.database import SessionLocal
+    from routes.ticket_routes import _get_group
+    from src.tool_execution import vet_workspace
+    db = SessionLocal()
+    try:
+        g = _get_group(db, owner, group_name)
+        folder = (g.folder or "").strip() if g else ""
+    finally:
+        db.close()
+    if not folder:
+        return base
+    base_real = os.path.realpath(base)
+    joined = os.path.realpath(os.path.join(base_real, folder))
+    if joined != base_real and not joined.startswith(base_real + os.sep):
+        return None
+    try:
+        os.makedirs(joined, exist_ok=True)
+    except OSError:
+        return None
+    return vet_workspace(joined)
+
+
 # ── DB helpers (short-lived sessions, matching the route/tool convention) ────
 def _load_ticket(db, ticket_id: str, owner: Optional[str]):
     from core.database import Ticket
@@ -303,6 +334,7 @@ def _ticket_snapshot(ticket_id: str, owner: Optional[str], comment_limit: int = 
             "title": t.title or "(untitled)",
             "description": t.description or "",
             "status": t.status,
+            "group": getattr(t, "group_name", None),
             "comments": [{"author": c.author or "?", "body": c.body} for c in comments[-comment_limit:]],
         }
     finally:
@@ -320,15 +352,21 @@ def _comments_block(snap: Dict) -> str:
 def _build_user_message(stage: str, snap: Dict, workspace: Optional[str], feedback: Optional[str]) -> str:
     title = snap["title"]
     desc = snap["description"] or "(no description)"
+    # For grouped tickets the workspace is already the group's project folder —
+    # tell the agent so it treats that folder as the entire project.
+    group_note = ""
+    if snap.get("group"):
+        group_note = (f"\nThis ticket belongs to the project group '{snap['group']}'. The workspace "
+                      "directory above is that project's folder — it is the whole project; work only there.")
     if stage == "formulator":
         msg = f"# Ticket to reformulate\n\nTitle: {title}\n\nCurrent description:\n{desc}"
         if workspace:
-            msg += f"\n\nWorkspace directory (read-only — inspect it to ground your spec in the real code): {workspace}"
+            msg += f"\n\nWorkspace directory (read-only — inspect it to ground your spec in the real code): {workspace}{group_note}"
         return msg + _comments_block(snap)
     if stage == "coder":
         msg = (
             f"# Implement this ticket\n\nTitle: {title}\n\nSpecification:\n{desc}\n\n"
-            f"Workspace directory (all your file/shell work happens here): {workspace}"
+            f"Workspace directory (all your file/shell work happens here): {workspace}{group_note}"
             f"{_comments_block(snap)}"
         )
         if feedback:
@@ -337,7 +375,7 @@ def _build_user_message(stage: str, snap: Dict, workspace: Optional[str], feedba
     # reviewer
     return (
         f"# Review this implementation\n\nTitle: {title}\n\nSpecification the coder had to implement:\n{desc}\n\n"
-        f"Workspace directory to inspect/test: {workspace}{_comments_block(snap)}\n\n"
+        f"Workspace directory to inspect/test: {workspace}{group_note}{_comments_block(snap)}\n\n"
         "Verify the spec was met exactly, then give your VERDICT (and any EXTRA ideas)."
     )
 
@@ -555,7 +593,8 @@ def _resolve_stage(stage: str, owner: Optional[str]) -> Optional[Tuple[str, str,
 
 # ── Child ticket creation (reviewer EXTRA ideas) ─────────────────────────────
 def _create_child_ticket(owner: Optional[str], title: str, root_id: str, depth: int,
-                         parent_title: str = "", parent_id: Optional[str] = None) -> Tuple[str, bool]:
+                         parent_title: str = "", parent_id: Optional[str] = None,
+                         group_name: Optional[str] = None) -> Tuple[str, bool]:
     """Create a follow-up ticket in New (source=agent), linked to its origin ticket.
 
     Returns (id, enrolled)."""
@@ -586,6 +625,8 @@ def _create_child_ticket(owner: Optional[str], title: str, root_id: str, depth: 
             description=desc,
             status="New", position=position, source="agent", pipeline_state=state,
             parent_id=parent_id,
+            # Follow-ups stay in the parent's project group (same workspace folder).
+            group_name=group_name,
         )
         db.add(t)
         _log_event(db, cid, "created", "Reviewer", to_value="New")
@@ -615,17 +656,23 @@ async def _run_stage(stage: str, ticket_id: str, owner: Optional[str], feedback:
         raise RuntimeError(f"__misconfig__:Model for '{name}' is not configured or is disabled.")
     chat_url, model, headers = resolved
 
-    # Coder/reviewer require the workspace; the formulator gets it too (its
-    # tools are read-only) so the spec can cite real paths and symbols instead
-    # of guessed ones — but optionally: a blind rewrite still beats none.
-    from src.tool_execution import vet_workspace
-    workspace = vet_workspace(_coder_workspace())
-    if stage in ("coder", "reviewer") and not workspace:
-        raise RuntimeError("__misconfig__:The Coder workspace directory is not set or is invalid.")
-
     snap = _ticket_snapshot(ticket_id, owner)
     if not snap:
         raise RuntimeError("__misconfig__:Ticket not found.")
+
+    # Coder/reviewer require the workspace; the formulator gets it too (its
+    # tools are read-only) so the spec can cite real paths and symbols instead
+    # of guessed ones — but optionally: a blind rewrite still beats none.
+    # A grouped ticket narrows the workspace to the group's project subfolder.
+    from src.tool_execution import vet_workspace
+    workspace = vet_workspace(_coder_workspace())
+    if workspace and snap.get("group"):
+        workspace = _group_workspace(workspace, owner, snap["group"])
+        if not workspace:
+            raise RuntimeError(f"__misconfig__:The workspace folder for group '{snap['group']}' is "
+                               "invalid — it must be a usable folder inside the coder workspace.")
+    if stage in ("coder", "reviewer") and not workspace:
+        raise RuntimeError("__misconfig__:The Coder workspace directory is not set or is invalid.")
 
     system = CORE_PREAMBLE[stage] + ("\n\n" + cfg["system_prompt"].strip() if cfg.get("system_prompt") else "")
     user = _build_user_message(stage, snap, workspace, feedback)
@@ -720,10 +767,12 @@ async def _drive(ticket_id: str, owner: Optional[str]) -> None:
             root_id = state.get("root") or ticket_id
             depth = int(state.get("depth") or 0)
             # Spawn child tickets for extra ideas.
-            parent_title = (_ticket_snapshot(ticket_id, owner) or {}).get("title", "") if extras else ""
+            parent_snap = (_ticket_snapshot(ticket_id, owner) or {}) if extras else {}
+            parent_title = parent_snap.get("title", "")
             for extra in extras:
                 cid, enrolled = _create_child_ticket(owner, extra, root_id, depth + 1,
-                                                     parent_title=parent_title, parent_id=ticket_id)
+                                                     parent_title=parent_title, parent_id=ticket_id,
+                                                     group_name=parent_snap.get("group"))
                 if enrolled:
                     _post_comment(ticket_id, name, f"➕ Extra idea → new ticket in New (runs automatically): {extra}")
                     _spawn(_run_pipeline(cid, owner))

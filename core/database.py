@@ -1100,6 +1100,30 @@ def _migrate_add_pipeline_state_column():
             pass
 
 
+def _migrate_add_ticket_group_column():
+    """Add group_name column to tickets if it doesn't exist (ticket groups)."""
+    import sqlite3
+    db_path = DATABASE_URL.replace("sqlite:///", "")
+    if not os.path.exists(db_path):
+        return
+    conn = None
+    try:
+        conn = sqlite3.connect(db_path)
+        cursor = conn.execute("PRAGMA table_info(tickets)")
+        columns = [row[1] for row in cursor.fetchall()]
+        if columns and "group_name" not in columns:
+            conn.execute("ALTER TABLE tickets ADD COLUMN group_name TEXT")
+            conn.commit()
+            logging.getLogger(__name__).info("Migrated: added 'group_name' column to tickets")
+    except Exception as e:
+        logging.getLogger(__name__).warning(f"group_name migration failed: {e}")
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 def _migrate_add_ticket_parent_id_column():
     """Add parent_id column to tickets if it doesn't exist (ticket linking)."""
     import sqlite3
@@ -1836,6 +1860,27 @@ class Ticket(TimestampMixin, Base):
     # {enrolled, stage, depth, root, claim, status, coder_retries}. NULL = never
     # assigned to the AI pipeline. Server-owned — the client never writes it.
     pipeline_state = Column(Text, nullable=True)
+    # Name of the TicketGroup this ticket belongs to (soft reference like owner,
+    # NOT an FK — deleting a group keeps its tickets, they just become ungrouped).
+    # A group scopes the AI pipeline to the group's workspace subfolder.
+    group_name  = Column(String, nullable=True, index=True)
+
+
+class TicketGroup(TimestampMixin, Base):
+    """A ticket grouping (project). Maps tickets to a workspace subfolder.
+
+    ``folder`` is a path relative to the configured coder workspace; the AI
+    pipeline confines its agents to that subfolder for grouped tickets, so
+    multiple projects can share one workspace without seeing each other.
+    """
+    __tablename__ = "ticket_groups"
+
+    id          = Column(String, primary_key=True, index=True)
+    owner       = Column(String, nullable=True, index=True)   # username, mirrors Ticket.owner
+    name        = Column(String, nullable=False)              # display name, unique per owner (route layer)
+    folder      = Column(String, nullable=True)               # workspace-relative subfolder ("" = whole workspace)
+    color       = Column(String, nullable=True)               # chip color in the board UI
+    description = Column(Text, nullable=True)
 
 
 class TicketComment(TimestampMixin, Base):
@@ -2107,6 +2152,7 @@ def init_db():
     _migrate_backfill_task_folders()
     _migrate_add_pipeline_state_column()
     _migrate_add_ticket_parent_id_column()
+    _migrate_add_ticket_group_column()
 
 
 def _migrate_backfill_task_folders():

@@ -1011,26 +1011,51 @@ def _classify_agent_request(messages: List[Dict], last_user: str) -> Dict[str, o
     def has(*patterns: str) -> bool:
         return any(re.search(p, q) for p in patterns)
 
-    if has(r"\b(cookbook|serve|serving|served|launch|start|preset|vllm|sglang|llama\.?cpp|ollama|download|downloading|pull|cached models?|running models?|model servers?|models? (?:are )?running|what models?|model picker|gpu box|kierkegaard|odysseus|ajax|qwen|gemma|llama|mistral|minimax)\b"):
+    if has(
+        r"\b(cookbook|serve|serving|served|launch|start|preset|vllm|sglang|llama\.?cpp|ollama|download|downloading|pull|cached models?|running models?|model servers?|models? (?:are )?running|what models?|model picker|gpu box|kierkegaard|odysseus|ajax|qwen|gemma|llama|mistral|minimax)\b",
+        r"\b(starte|laufende[sn]? modelle?|welche modelle|modell (?:starten|stoppen|beenden|laden)|(?:stoppe|beende) (?:das|den|die) (?:modell|server)|gpu-server|gpu-box|herunterladen|runterladen|was läuft|was laeuft)\b",
+    ):
         domains.add("cookbook")
-    if has(r"\b(emails?|mails?|gmail|inbox|reply|forward|cc|bcc|send email|compose email|draft email|message chris|message him|message her)\b"):
+    if has(
+        r"\b(emails?|mails?|gmail|inbox|reply|forward|cc|bcc|send email|compose email|draft email|message chris|message him|message her)\b",
+        r"\b(e-mails?|posteingang|ungelesene?|sende|senden|schicke|schicken|nachricht)\b",
+    ):
         domains.add("email")
-    if has(r"\b(notes?|todos?|to-dos?|checklists?|task list|remind me|reminders?|buy|pickup|pick up)\b"):
+    if has(
+        r"\b(notes?|todos?|to-dos?|checklists?|task list|remind me|reminders?|buy|pickup|pick up)\b",
+        r"\b(notiz(?:en)?|erinnerung(?:en)?|erinnere? mich|checkliste[n]?|einkaufsliste|merkzettel|aufgabenliste|denk daran)\b",
+    ):
         domains.add("notes_calendar_tasks")
-    if has(r"\b(every day|every morning|every evening|recurring|automatically|cron|scheduled task|background task)\b"):
+    if has(
+        r"\b(every day|every morning|every evening|recurring|automatically|cron|scheduled task|background task)\b",
+        r"\b(jeden (?:tag|morgen|abend)|jede (?:woche|nacht|stunde)|t[äa]glich|taeglich|w[öo]chentlich|woechentlich|monatlich|st[üu]ndlich|stuendlich|regelm[äa]ßig|regelmaessig|wiederkehrend|automatisch|geplante aufgabe)\b",
+    ):
         domains.add("notes_calendar_tasks")
-    if has(r"\b(calendar|event|meeting|appointment|schedule)\b"):
+    if has(
+        r"\b(calendar|event|meeting|appointment|schedule)\b",
+        # German: "Kalendereintrag anlegen", "Trag den Termin ein",
+        # "Besprechung morgen 10 Uhr". kalender\w* covers compounds
+        # (Kalendereintrag, Kalenderwoche); termin is enumerated so
+        # "terminal" does not match.
+        r"\b(kalender\w*|termins?|termine[ns]?|besprechung(?:en)?|verabredung(?:en)?)\b",
+    ):
         domains.add("notes_calendar_tasks")
     _code_write_intent = has(
         r"\b(?:python|javascript|typescript|java|c\+\+|cpp|c#|csharp|rust|go|golang|"
         r"ruby|php|swift|kotlin|bash|shell|html|css|sql)\b",
         r"\b(?:code|script|program|game|function|class|module|app)\b",
     )
-    if has(r"\b(documents?|docs?|draft|compose|poem|story|essay|outline|letter|edit|rewrite|proofread|suggest|feedback|review this|make a file)\b"):
+    if has(
+        r"\b(documents?|docs?|draft|compose|poem|story|essay|outline|letter|edit|rewrite|proofread|suggest|feedback|review this|make a file)\b",
+        r"\b(dokumente?|entwurf|gedicht|geschichte|aufsatz|gliederung|brief|anschreiben|bearbeite|überarbeite|ueberarbeite|korrigiere|verfasse|ersetze)\b",
+    ):
         domains.add("documents")
-    if "notes_calendar_tasks" not in domains and has(r"\bwrite\b"):
+    if "notes_calendar_tasks" not in domains and has(r"\b(write|schreibe?|schreib mir)\b"):
         domains.add("documents")
-    if has(r"\b(search|web|google|look up|latest|news|current|weather|forecast|stock price|price of|website|url|https?://|www\.)\b"):
+    if has(
+        r"\b(search|web|google|look up|latest|news|current|weather|forecast|stock price|price of|website|url|https?://|www\.)\b",
+        r"\b(suche?|websuche|internetsuche|im internet|schlag nach|schau nach|sieh nach|aktuelle?n?|neueste[n]?|wetter|wettervorhersage|aktienkurs|preis von|was kostet)\b",
+    ):
         domains.add("web")
     if has(
         r"\b(wyszukaj|wyszukać|wyszukac)\b.*\b(internet|internecie|online|web)\b",
@@ -1038,13 +1063,25 @@ def _classify_agent_request(messages: List[Dict], last_user: str) -> Dict[str, o
         r"\b(aktualn\w*|bieżąc\w*|biezac\w*|dzisiaj|teraz)\b.*\b(pogod\w*|temperatur\w*)\b",
     ):
         domains.add("web")
-    if has(r"\b(research|deep dive|investigate|look into)\b"):
+    if has(
+        r"\b(research|deep dive|investigate|look into)\b",
+        r"\b(recherche|recherchier\w*|tiefenrecherche|untersuche|nachforsch\w*)\b",
+    ):
         domains.add("web")
-    if has(r"\b(open|show|toggle|turn on|turn off|disable|enable|switch model|change model|settings|theme|panel)\b"):
+    if has(
+        r"\b(open|show|toggle|turn on|turn off|disable|enable|switch model|change model|settings|theme|panel)\b",
+        r"\b(öffne|oeffne|zeige?|schalte|deaktiviere|aktiviere|einstellungen|farbschema|dunkelmodus|modell wechseln|wechsle)\b",
+    ):
         domains.add("ui")
-    if has(r"\b(session|chat history|rename chat|delete chat|archive chat|fork chat|list chats)\b"):
+    if has(
+        r"\b(session|chat history|rename chat|delete chat|archive chat|fork chat|list chats)\b",
+        r"\b(sitzung(?:en)?|chatverlauf|meine chats|chats? (?:umbenennen|löschen|loeschen|archivieren)|(?:benenne|lösche|loesche|archiviere) den chat)\b",
+    ):
         domains.add("sessions")
-    if has(r"\b(file|folder|directory|repo|git|grep|find in files|read file|edit file|shell|terminal|bash)\b"):
+    if has(
+        r"\b(file|folder|directory|repo|git|grep|find in files|read file|edit file|shell|terminal|bash)\b",
+        r"\b(datei(?:en)?|ordner|verzeichnis(?:se)?)\b",
+    ):
         domains.add("files")
     if has(
         r"\b(run|execute|test|debug|fix|save|create|edit|read|open)\b.{0,40}\b("
@@ -1060,12 +1097,19 @@ def _classify_agent_request(messages: List[Dict], last_user: str) -> Dict[str, o
     # Managing detached bash jobs: "kill the background job", "stop the job",
     # "kill that job", "check the job output", "is the bg job done".
     if (has(r"\b(background|bg)\s+(jobs?|task)\b")
-            or has(r"\b(kill|stop|cancel|terminate|check|tail|show|list)\b.{0,16}\bjobs?\b")
-            or has(r"\bjobs?\b.{0,16}\b(output|status|done|finished|running)\b")):
+            or has(r"\bhintergrund(?:jobs?|aufgabe|-job)\b", r"\bjobs?\s+im\s+hintergrund\b")
+            or has(r"\b(kill|stop|cancel|terminate|check|tail|show|list|beende|stoppe|breche?|prüfe|pruefe|zeige?|liste)\b.{0,16}\bjobs?\b")
+            or has(r"\bjobs?\b.{0,16}\b(output|status|done|finished|running|ausgabe|fertig|läuft|laeuft)\b")):
         domains.add("files")
-    if has(r"\b(endpoint|api token|mcp|webhook|preference|configure|config|setting)\b"):
+    if has(
+        r"\b(endpoint|api token|mcp|webhook|preference|configure|config|setting)\b",
+        r"\b(einstellung(?:en)?|konfigurier\w*|suchmaschine|standardmodell|voreinstellung(?:en)?)\b",
+    ):
         domains.add("settings")
-    if has(r"\b(contact|contacts|phone|phone number|address book|vcard)\b"):
+    if has(
+        r"\b(contact|contacts|phone|phone number|address book|vcard)\b",
+        r"\b(kontakte?|telefonnummer|handynummer|adressbuch)\b",
+    ):
         domains.add("contacts")
     # API-integration intent — calling a configured service via the api_call
     # tool. Without this the #3794 repro ("Use the api_call tool to call Home
@@ -1073,7 +1117,7 @@ def _classify_agent_request(messages: List[Dict], last_user: str) -> Dict[str, o
     # and the tool never reached the schema filter. Detect it explicitly so the
     # "integrations" domain seeds api_call deterministically (see
     # _DOMAIN_TOOL_MAP), independent of embedding retrieval.
-    if has(r"\bapi[ _]call\b", r"\bintegrations?\b",
+    if has(r"\bapi[ _]call\b", r"\bintegrations?\b", r"\bintegrationen\b",
            r"\b(?:home ?assistant|miniflux|gitea|linkding|jellyfin)\b"):
         domains.add("integrations")
 

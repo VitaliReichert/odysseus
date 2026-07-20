@@ -12,6 +12,8 @@ as an immutable TicketEvent so the full history of a ticket is always available.
 """
 
 import json
+import os
+import re
 import uuid
 import logging
 from typing import Dict, Any, Optional, List
@@ -21,7 +23,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sqlalchemy import func
 
-from core.database import SessionLocal, Ticket, TicketComment, TicketEvent, TICKET_STATUSES
+from core.database import SessionLocal, Ticket, TicketComment, TicketEvent, TicketGroup, TICKET_STATUSES
 from src.auth_helpers import require_user
 
 logger = logging.getLogger(__name__)
@@ -41,6 +43,7 @@ class TicketCreate(BaseModel):
     source: str = "user"
     session_id: Optional[str] = None
     parent_id: Optional[str] = None         # ticket this one originated from
+    group: Optional[str] = None             # group name; unknown names are auto-created
 
 
 class TicketUpdate(BaseModel):
@@ -52,6 +55,21 @@ class TicketUpdate(BaseModel):
     labels: Optional[list] = None
     agent_session_id: Optional[str] = None
     parent_id: Optional[str] = None         # set to "" to unlink
+    group: Optional[str] = None             # group name; set to "" to ungroup
+
+
+class GroupCreate(BaseModel):
+    name: str
+    folder: Optional[str] = None            # workspace-relative subfolder; defaults to a slug of the name
+    color: Optional[str] = None
+    description: Optional[str] = None
+
+
+class GroupUpdate(BaseModel):
+    name: Optional[str] = None              # renaming also renames it on all its tickets
+    folder: Optional[str] = None            # set to "" for "whole workspace"
+    color: Optional[str] = None
+    description: Optional[str] = None
 
 
 class MoveRequest(BaseModel):
@@ -72,6 +90,128 @@ class CommentCreate(BaseModel):
 # ---------------------------------------------------------------------------
 # Serializers
 # ---------------------------------------------------------------------------
+
+# Chip colors cycled through when a group is created without an explicit color.
+_GROUP_COLORS = ["#8b5cf6", "#0ea5e9", "#10b981", "#f59e0b", "#ef4444", "#ec4899", "#14b8a6", "#6366f1"]
+
+
+def slugify_folder(name: str) -> str:
+    """Derive a safe workspace subfolder name from a group name."""
+    slug = re.sub(r"[^a-z0-9._-]+", "-", (name or "").strip().lower()).strip("-._")
+    return slug or "project"
+
+
+def safe_group_folder(folder: Optional[str]) -> Optional[str]:
+    """Normalize a workspace-relative group folder; None if it can't be made safe.
+
+    The pipeline joins this under the coder workspace, so it must stay relative
+    and free of parent-directory escapes. Nested folders ("clients/acme") are
+    allowed. Empty string is valid and means "the whole workspace".
+    """
+    f = (folder or "").strip().replace("\\", "/").strip("/")
+    if not f:
+        return ""
+    parts = [p for p in f.split("/") if p not in ("", ".")]
+    if any(p == ".." or p.startswith("~") for p in parts):
+        return None
+    # Windows drive letters ("C:") would make os.path.join discard the base.
+    if any(":" in p for p in parts):
+        return None
+    return "/".join(parts)
+
+
+# Dependency/build dirs that are never sensible project folders; hidden dirs
+# (".git", ".venv", …) are skipped by the leading-dot check.
+_FOLDER_SCAN_SKIP = {"node_modules", "__pycache__", "venv", "dist", "build", "target"}
+
+
+def list_workspace_folders(base: str, depth: int = 2, limit: int = 200) -> List[str]:
+    """Existing subfolders of the coder workspace, as group-folder suggestions.
+
+    Shallow scan (``depth`` levels, so nested folders like "clients/acme" show
+    up too), skipping hidden and dependency/build dirs, capped at ``limit`` so
+    a huge mounted workspace can't flood the response.
+    """
+    if not base or not os.path.isdir(base):
+        return []
+    out: List[str] = []
+
+    def _scan(dir_path: str, rel: str, level: int) -> None:
+        if level > depth or len(out) >= limit:
+            return
+        try:
+            entries = sorted(os.scandir(dir_path), key=lambda e: e.name.lower())
+        except OSError:
+            return
+        for entry in entries:
+            if len(out) >= limit:
+                return
+            try:
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+            except OSError:
+                continue
+            if entry.name.startswith(".") or entry.name in _FOLDER_SCAN_SKIP:
+                continue
+            rel_path = f"{rel}/{entry.name}" if rel else entry.name
+            out.append(rel_path)
+            _scan(entry.path, rel_path, level + 1)
+
+    _scan(os.path.realpath(base), "", 1)
+    return out
+
+
+def _get_group(db, owner: Optional[str], name: str) -> Optional[TicketGroup]:
+    """Look up a group by (owner, name), case-insensitively."""
+    name = (name or "").strip()
+    if not name:
+        return None
+    q = db.query(TicketGroup).filter(func.lower(TicketGroup.name) == name.lower())
+    if owner is not None:
+        q = q.filter(TicketGroup.owner == owner)
+    return q.first()
+
+
+def _ensure_group(db, owner: Optional[str], name: str,
+                  folder: Optional[str] = None, color: Optional[str] = None,
+                  description: Optional[str] = None) -> Optional[TicketGroup]:
+    """Get the group by name or create it (folder defaults to a slug of the name).
+
+    Returns None only for an unusable name/folder. Does NOT commit — callers
+    batch it with their ticket writes.
+    """
+    name = (name or "").strip()
+    if not name:
+        return None
+    g = _get_group(db, owner, name)
+    if g:
+        return g
+    safe = safe_group_folder(folder if folder is not None else slugify_folder(name))
+    if safe is None:
+        return None
+    count = db.query(func.count(TicketGroup.id)).scalar() or 0
+    g = TicketGroup(
+        id=str(uuid.uuid4()), owner=owner, name=name[:100], folder=safe,
+        color=color or _GROUP_COLORS[count % len(_GROUP_COLORS)],
+        description=description,
+    )
+    db.add(g)
+    return g
+
+
+def _group_to_dict(g: TicketGroup, ticket_count: Optional[int] = None) -> Dict[str, Any]:
+    d = {
+        "id": g.id,
+        "name": g.name,
+        "folder": g.folder or "",
+        "color": g.color,
+        "description": g.description,
+        "created_at": g.created_at.isoformat() + "Z" if g.created_at else None,
+    }
+    if ticket_count is not None:
+        d["ticket_count"] = ticket_count
+    return d
+
 
 def _ticket_to_dict(t: Ticket, comment_count: Optional[int] = None) -> Dict[str, Any]:
     labels = None
@@ -99,6 +239,7 @@ def _ticket_to_dict(t: Ticket, comment_count: Optional[int] = None) -> Dict[str,
         "labels": labels,
         "source": t.source,
         "session_id": t.session_id,
+        "group": getattr(t, "group_name", None),
         "parent_id": getattr(t, "parent_id", None),
         "agent_session_id": getattr(t, "agent_session_id", None),
         "pipeline_state": pipeline_state,
@@ -184,7 +325,7 @@ def setup_ticket_routes(task_scheduler=None, upload_handler=None):
         return t
 
     @router.get("")
-    def list_tickets(request: Request, status: Optional[str] = None):
+    def list_tickets(request: Request, status: Optional[str] = None, group: Optional[str] = None):
         user = _owner(request)
         db = SessionLocal()
         try:
@@ -193,6 +334,12 @@ def setup_ticket_routes(task_scheduler=None, upload_handler=None):
                 q = q.filter(Ticket.owner == user)
             if status:
                 q = q.filter(Ticket.status == status)
+            if group is not None:
+                # group="" filters to ungrouped tickets; a name filters to that group.
+                if group == "":
+                    q = q.filter((Ticket.group_name.is_(None)) | (Ticket.group_name == ""))
+                else:
+                    q = q.filter(func.lower(Ticket.group_name) == group.lower())
             tickets = q.order_by(Ticket.position.asc(), Ticket.updated_at.desc()).all()
             # One grouped query for comment counts (avoids N+1).
             counts = dict(
@@ -200,9 +347,14 @@ def setup_ticket_routes(task_scheduler=None, upload_handler=None):
                 .group_by(TicketComment.ticket_id)
                 .all()
             )
+            gq = db.query(TicketGroup)
+            if user is not None:
+                gq = gq.filter(TicketGroup.owner == user)
+            groups = gq.order_by(TicketGroup.name.asc()).all()
             return {
                 "tickets": [_ticket_to_dict(t, comment_count=counts.get(t.id, 0)) for t in tickets],
                 "statuses": TICKET_STATUSES,
+                "groups": [_group_to_dict(g) for g in groups],
             }
         finally:
             db.close()
@@ -225,6 +377,7 @@ def setup_ticket_routes(task_scheduler=None, upload_handler=None):
                 parent = db.query(Ticket).filter(Ticket.id == body.parent_id).first()
                 if parent and user is not None and parent.owner != user:
                     parent = None
+            group = _ensure_group(db, user, body.group) if body.group else None
             ticket = Ticket(
                 id=str(uuid.uuid4()),
                 owner=user,
@@ -238,15 +391,144 @@ def setup_ticket_routes(task_scheduler=None, upload_handler=None):
                 source=body.source or "user",
                 session_id=body.session_id,
                 parent_id=parent.id if parent else None,
+                group_name=group.name if group else None,
             )
             db.add(ticket)
             _log_event(db, ticket.id, "created", user, to_value=status)
+            if group:
+                _log_event(db, ticket.id, "edited", user, field="group", to_value=group.name)
             if parent:
                 _log_event(db, ticket.id, "linked", user, field="parent", to_value=parent.id)
                 _log_event(db, parent.id, "linked", user, field="child", to_value=ticket.id)
             db.commit()
             db.refresh(ticket)
             return _ticket_to_dict(ticket, comment_count=0)
+        finally:
+            db.close()
+
+    # ------------------------------------------------------------------ groups
+    # NOTE: registered before the /{ticket_id} routes — FastAPI matches in
+    # registration order, so "/groups" must not be captured as a ticket id.
+
+    @router.get("/groups")
+    def list_groups(request: Request):
+        user = _owner(request)
+        db = SessionLocal()
+        try:
+            q = db.query(TicketGroup)
+            if user is not None:
+                q = q.filter(TicketGroup.owner == user)
+            groups = q.order_by(TicketGroup.name.asc()).all()
+            tq = db.query(func.lower(Ticket.group_name), func.count(Ticket.id))
+            if user is not None:
+                tq = tq.filter(Ticket.owner == user)
+            counts = dict(tq.group_by(func.lower(Ticket.group_name)).all())
+            return {"groups": [
+                _group_to_dict(g, ticket_count=counts.get((g.name or "").lower(), 0)) for g in groups
+            ]}
+        finally:
+            db.close()
+
+    @router.get("/groups/workspace")
+    def group_workspace_info(request: Request):
+        """Coder-workspace info for the "New group" dialog + settings hints.
+
+        Resolves the workspace the same way the pipeline does (the Settings →
+        Ticket AI Agents value wins, else the ODYSSEUS_TICKET_WORKSPACE env
+        default that docker-compose bind-mounts) and lists its existing
+        subfolders so they can be suggested as group folders.
+        """
+        _owner(request)
+        from src.ticket_pipeline import get_stage_config
+        settings_ws = (get_stage_config("coder").get("workspace") or "").strip()
+        env_ws = (os.environ.get("ODYSSEUS_TICKET_WORKSPACE") or "").strip()
+        workspace = settings_ws or env_ws
+        return {
+            "workspace": workspace,
+            "source": "settings" if settings_ws else ("env" if env_ws else None),
+            "env_workspace": env_ws,
+            "folders": list_workspace_folders(workspace),
+        }
+
+    @router.post("/groups")
+    def create_group(request: Request, body: GroupCreate):
+        user = _owner(request)
+        name = (body.name or "").strip()
+        if not name:
+            raise HTTPException(400, "A group name is required")
+        db = SessionLocal()
+        try:
+            if _get_group(db, user, name):
+                raise HTTPException(409, f"A group named '{name}' already exists")
+            if body.folder is not None and safe_group_folder(body.folder) is None:
+                raise HTTPException(400, "Invalid folder: it must be a relative path inside the workspace")
+            g = _ensure_group(db, user, name, folder=body.folder,
+                              color=body.color, description=body.description)
+            if not g:
+                raise HTTPException(400, "Invalid group name")
+            db.commit()
+            db.refresh(g)
+            return _group_to_dict(g, ticket_count=0)
+        finally:
+            db.close()
+
+    def _get_owned_group(db, group_id: str, user: Optional[str]) -> TicketGroup:
+        g = db.query(TicketGroup).filter(TicketGroup.id == group_id).first()
+        if not g or (user is not None and g.owner != user):
+            raise HTTPException(404, "Group not found")
+        return g
+
+    @router.put("/groups/{group_id}")
+    def update_group(request: Request, group_id: str, body: GroupUpdate):
+        user = _owner(request)
+        db = SessionLocal()
+        try:
+            g = _get_owned_group(db, group_id, user)
+            if body.name is not None:
+                new_name = body.name.strip()
+                if not new_name:
+                    raise HTTPException(400, "The group name cannot be empty")
+                clash = _get_group(db, user, new_name)
+                if clash and clash.id != g.id:
+                    raise HTTPException(409, f"A group named '{new_name}' already exists")
+                if new_name != g.name:
+                    # Keep the soft reference on the tickets in sync.
+                    tq = db.query(Ticket).filter(func.lower(Ticket.group_name) == g.name.lower())
+                    if user is not None:
+                        tq = tq.filter(Ticket.owner == user)
+                    for t in tq.all():
+                        t.group_name = new_name
+                    g.name = new_name[:100]
+            if body.folder is not None:
+                safe = safe_group_folder(body.folder)
+                if safe is None:
+                    raise HTTPException(400, "Invalid folder: it must be a relative path inside the workspace")
+                g.folder = safe
+            if body.color is not None:
+                g.color = body.color or None
+            if body.description is not None:
+                g.description = body.description or None
+            db.commit()
+            db.refresh(g)
+            return _group_to_dict(g)
+        finally:
+            db.close()
+
+    @router.delete("/groups/{group_id}")
+    def delete_group(request: Request, group_id: str):
+        user = _owner(request)
+        db = SessionLocal()
+        try:
+            g = _get_owned_group(db, group_id, user)
+            # Soft reference: tickets survive, they just become ungrouped.
+            tq = db.query(Ticket).filter(func.lower(Ticket.group_name) == g.name.lower())
+            if user is not None:
+                tq = tq.filter(Ticket.owner == user)
+            for t in tq.all():
+                t.group_name = None
+            db.delete(g)
+            db.commit()
+            return {"ok": True}
         finally:
             db.close()
 
@@ -313,6 +595,19 @@ def setup_ticket_routes(task_scheduler=None, upload_handler=None):
                 t.assignee = body.assignee
             if body.labels is not None:
                 t.labels = json.dumps(body.labels)
+            if body.group is not None:
+                new_group = body.group.strip()
+                old_group = getattr(t, "group_name", None) or ""
+                if new_group.lower() != old_group.lower():
+                    if new_group:
+                        g = _ensure_group(db, user, new_group)
+                        if not g:
+                            raise HTTPException(400, "Invalid group name")
+                        t.group_name = g.name
+                    else:
+                        t.group_name = None
+                    _log_event(db, t.id, "edited", user, field="group",
+                               from_value=old_group or None, to_value=t.group_name)
             if body.agent_session_id is not None:
                 t.agent_session_id = body.agent_session_id
             if body.parent_id is not None:

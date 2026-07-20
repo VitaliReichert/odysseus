@@ -24,8 +24,9 @@ logger = logging.getLogger(__name__)
 async def do_manage_tickets(content: str, owner: Optional[str] = None) -> Dict:
     """Handle manage_tickets tool calls: CRUD + move + comment on Kanban tickets."""
     from sqlalchemy import func as _func
-    from core.database import SessionLocal, Ticket, TicketComment, TicketEvent, TICKET_STATUSES
-    from routes.ticket_routes import _log_event, _renumber_column
+    from core.database import SessionLocal, Ticket, TicketComment, TicketEvent, TicketGroup, TICKET_STATUSES
+    from routes.ticket_routes import (_log_event, _renumber_column, _ensure_group,
+                                      _get_group, safe_group_folder)
 
     try:
         args = _parse_tool_args(content)
@@ -46,6 +47,12 @@ async def do_manage_tickets(content: str, owner: Optional[str] = None) -> Dict:
         "stop_pipeline": "stop_ai", "abort": "stop_ai", "unassign": "stop_ai",
         "set_status": "move", "change_status": "move", "update_status": "move",
         "set_column": "move", "transition": "move",
+        "group": "set_group", "tag": "set_group", "assign_group": "set_group",
+        "set_project": "set_group", "ungroup": "set_group", "untag": "set_group",
+        "groups": "list_groups", "show_groups": "list_groups", "list_projects": "list_groups",
+        "new_group": "create_group", "add_group": "create_group", "create_project": "create_group",
+        "edit_group": "update_group", "rename_group": "update_group",
+        "remove_group": "delete_group", "drop_group": "delete_group",
     }
     action = _ACTION_ALIASES.get(raw_action, raw_action)
     # Models routinely send near-miss parameter names — normalise them instead
@@ -105,13 +112,15 @@ async def do_manage_tickets(content: str, owner: Optional[str] = None) -> Dict:
             for t in sorted(col, key=lambda x: x.position or 0):
                 prio = f" !{t.priority}" if t.priority else ""
                 who = f" @{t.assignee}" if t.assignee else ""
-                lines.append(f"- [{t.id[:8]}] {t.title or '(untitled)'}{prio}{who}")
+                grp = f" #{t.group_name}" if getattr(t, "group_name", None) else ""
+                lines.append(f"- [{t.id[:8]}] {t.title or '(untitled)'}{prio}{who}{grp}")
         return "\n".join(lines)
 
     def _fmt_detail(t) -> str:
         lines = [
             f"**{t.title or '(untitled)'}** [{t.id[:8]}]",
-            f"Column: {t.status} · Priority: {t.priority or '—'} · Assignee: {t.assignee or '—'}",
+            f"Column: {t.status} · Priority: {t.priority or '—'} · Assignee: {t.assignee or '—'}"
+            f" · Group: {getattr(t, 'group_name', None) or '—'}",
         ]
         if getattr(t, "parent_id", None):
             p = db.query(Ticket).filter(Ticket.id == t.parent_id).first()
@@ -187,8 +196,13 @@ async def do_manage_tickets(content: str, owner: Optional[str] = None) -> Dict:
             status_filter = str(args.get("status") or "").strip()
             if status_filter in TICKET_STATUSES:
                 q = q.filter(Ticket.status == status_filter)
+            group_filter = str(args.get("group") or "").strip()
+            if group_filter:
+                q = q.filter(_func.lower(Ticket.group_name) == group_filter.lower())
             tickets = q.order_by(Ticket.position.asc()).all()
             if not tickets:
+                if group_filter:
+                    return {"response": f"No tickets in group '{group_filter}'.", "exit_code": 0}
                 return {"response": "No tickets on the board.", "exit_code": 0}
             return {"results": _fmt_list(tickets), "exit_code": 0}
 
@@ -215,6 +229,12 @@ async def do_manage_tickets(content: str, owner: Optional[str] = None) -> Dict:
             if owner is not None:
                 cnt = cnt.filter(Ticket.owner == owner)
             position = cnt.scalar() or 0
+            group = None
+            gname = (args.get("group") or args.get("project") or "").strip()
+            if gname:
+                group = _ensure_group(db, owner, gname)
+                if not group:
+                    return {"error": f"Invalid group name '{gname}'", "exit_code": 1}
             t = Ticket(
                 id=str(_uuid.uuid4()),
                 owner=owner,
@@ -227,14 +247,19 @@ async def do_manage_tickets(content: str, owner: Optional[str] = None) -> Dict:
                 source="agent",
                 session_id=args.get("session_id"),
                 parent_id=parent.id if parent else None,
+                group_name=group.name if group else None,
             )
             db.add(t)
             _log_event(db, t.id, "created", actor, to_value=status)
+            if group:
+                _log_event(db, t.id, "edited", actor, field="group", to_value=group.name)
             if parent:
                 _log_event(db, t.id, "linked", actor, field="parent", to_value=parent.id)
                 _log_event(db, parent.id, "linked", actor, field="child", to_value=t.id)
             db.commit()
             msg = f"Ticket created: \"{title}\" in {status} (id: {t.id[:8]})"
+            if group:
+                msg += f", group '{group.name}'"
             if parent:
                 msg += f", linked to origin ticket \"{parent.title or '(untitled)'}\" [{parent.id[:8]}]"
             if args.get("assign_ai"):
@@ -260,6 +285,22 @@ async def do_manage_tickets(content: str, owner: Optional[str] = None) -> Dict:
                     _log_event(db, t.id, "edited", actor, field=field,
                                from_value=str(getattr(t, field) or ""), to_value=str(args[field]))
                     setattr(t, field, args[field])
+                    changed = True
+            # Group is handled outside the loop: the column is group_name, "" un-
+            # groups, and an unknown group is created on the fly.
+            if "group" in args or "project" in args:
+                gname = str(args.get("group") or args.get("project") or "").strip()
+                old_group = getattr(t, "group_name", None) or ""
+                if gname.lower() != old_group.lower():
+                    if gname:
+                        g = _ensure_group(db, owner, gname)
+                        if not g:
+                            return {"error": f"Invalid group name '{gname}'", "exit_code": 1}
+                        t.group_name = g.name
+                    else:
+                        t.group_name = None
+                    _log_event(db, t.id, "edited", actor, field="group",
+                               from_value=old_group or None, to_value=t.group_name)
                     changed = True
             # Link to an origin ticket after the fact.
             pid = (args.get("parent_id") or args.get("parent") or args.get("from_ticket")
@@ -325,6 +366,122 @@ async def do_manage_tickets(content: str, owner: Optional[str] = None) -> Dict:
                 return {"response": f"AI pipeline for \"{t.title}\" stopped.", "exit_code": 0}
             return {"error": "No AI pipeline is running for this ticket.", "exit_code": 1}
 
+        elif action == "set_group":
+            t, err = _resolve(args.get("id", ""))
+            if err:
+                return err
+            gname = str(args.get("group") or args.get("project") or args.get("name") or "").strip()
+            old_group = getattr(t, "group_name", None) or ""
+            if gname.lower() == old_group.lower():
+                return {"response": f"Ticket \"{t.title}\" is already in group '{gname}'." if gname
+                        else f"Ticket \"{t.title}\" is not in any group.", "exit_code": 0}
+            if gname:
+                g = _ensure_group(db, owner, gname)
+                if not g:
+                    return {"error": f"Invalid group name '{gname}'", "exit_code": 1}
+                t.group_name = g.name
+            else:
+                t.group_name = None
+            _log_event(db, t.id, "edited", actor, field="group",
+                       from_value=old_group or None, to_value=t.group_name)
+            db.commit()
+            if gname:
+                return {"response": f"Ticket \"{t.title}\" grouped under '{t.group_name}'. "
+                                    "The AI pipeline now works in that group's workspace folder.", "exit_code": 0}
+            return {"response": f"Ticket \"{t.title}\" removed from its group.", "exit_code": 0}
+
+        elif action == "list_groups":
+            q = db.query(TicketGroup)
+            if owner is not None:
+                q = q.filter(TicketGroup.owner == owner)
+            groups = q.order_by(TicketGroup.name.asc()).all()
+            if not groups:
+                return {"response": "No ticket groups exist yet. Create one with action='create_group' "
+                                    "(name + optional workspace folder).", "exit_code": 0}
+            tq = db.query(_func.lower(Ticket.group_name), _func.count(Ticket.id))
+            if owner is not None:
+                tq = tq.filter(Ticket.owner == owner)
+            counts = dict(tq.group_by(_func.lower(Ticket.group_name)).all())
+            lines = ["### Ticket groups"]
+            for g in groups:
+                n = counts.get((g.name or "").lower(), 0)
+                folder = f" · folder: {g.folder}" if g.folder else " · folder: (whole workspace)"
+                desc = f" — {g.description}" if g.description else ""
+                lines.append(f"- **{g.name}** ({n} tickets){folder}{desc}")
+            return {"results": "\n".join(lines), "exit_code": 0}
+
+        elif action == "create_group":
+            gname = str(args.get("name") or args.get("group") or args.get("title") or "").strip()
+            if not gname:
+                return {"error": "A group name is required (parameter 'name')", "exit_code": 1}
+            if _get_group(db, owner, gname):
+                return {"error": f"A group named '{gname}' already exists.", "exit_code": 1}
+            folder = args.get("folder")
+            if folder is not None and safe_group_folder(str(folder)) is None:
+                return {"error": f"Invalid folder '{folder}': it must be a relative path inside the "
+                                 "workspace (no '..', no absolute paths).", "exit_code": 1}
+            g = _ensure_group(db, owner, gname, folder=folder,
+                              color=args.get("color"), description=args.get("description"))
+            if not g:
+                return {"error": f"Invalid group name '{gname}'", "exit_code": 1}
+            db.commit()
+            return {"response": f"Group '{g.name}' created (workspace folder: {g.folder or '(whole workspace)'}). "
+                                "Assign tickets to it with action='set_group'.", "exit_code": 0}
+
+        elif action == "update_group":
+            gname = str(args.get("name") or args.get("group") or "").strip()
+            g = _get_group(db, owner, gname)
+            if not g:
+                return {"error": f"Group '{gname}' not found. Use action='list_groups' to see existing groups.",
+                        "exit_code": 1}
+            changed = False
+            new_name = str(args.get("new_name") or "").strip()
+            if new_name and new_name != g.name:
+                clash = _get_group(db, owner, new_name)
+                if clash and clash.id != g.id:
+                    return {"error": f"A group named '{new_name}' already exists.", "exit_code": 1}
+                tq = db.query(Ticket).filter(_func.lower(Ticket.group_name) == g.name.lower())
+                if owner is not None:
+                    tq = tq.filter(Ticket.owner == owner)
+                for t in tq.all():
+                    t.group_name = new_name
+                g.name = new_name[:100]
+                changed = True
+            if "folder" in args and args["folder"] is not None:
+                safe = safe_group_folder(str(args["folder"]))
+                if safe is None:
+                    return {"error": f"Invalid folder '{args['folder']}'", "exit_code": 1}
+                if safe != (g.folder or ""):
+                    g.folder = safe
+                    changed = True
+            for field in ("color", "description"):
+                if field in args and args[field] is not None and args[field] != getattr(g, field):
+                    setattr(g, field, args[field] or None)
+                    changed = True
+            if not changed:
+                return {"response": "No changes applied.", "exit_code": 0}
+            db.commit()
+            return {"response": f"Group '{g.name}' updated (folder: {g.folder or '(whole workspace)'}).",
+                    "exit_code": 0}
+
+        elif action == "delete_group":
+            gname = str(args.get("name") or args.get("group") or "").strip()
+            g = _get_group(db, owner, gname)
+            if not g:
+                return {"error": f"Group '{gname}' not found.", "exit_code": 1}
+            tq = db.query(Ticket).filter(_func.lower(Ticket.group_name) == g.name.lower())
+            if owner is not None:
+                tq = tq.filter(Ticket.owner == owner)
+            n = 0
+            for t in tq.all():
+                t.group_name = None
+                n += 1
+            title = g.name
+            db.delete(g)
+            db.commit()
+            return {"response": f"Group '{title}' deleted; {n} ticket(s) are now ungrouped "
+                                "(the tickets themselves were kept).", "exit_code": 0}
+
         elif action == "delete":
             t, err = _resolve(args.get("id", ""))
             if err:
@@ -336,7 +493,8 @@ async def do_manage_tickets(content: str, owner: Optional[str] = None) -> Dict:
 
         else:
             return {
-                "error": f"Unknown action: {action}. Use list/view/create/update/move/comment/assign_ai/stop_ai/delete",
+                "error": (f"Unknown action: {action}. Use list/view/create/update/move/comment/assign_ai/"
+                          "stop_ai/delete or set_group/list_groups/create_group/update_group/delete_group"),
                 "exit_code": 1,
             }
     except Exception as e:

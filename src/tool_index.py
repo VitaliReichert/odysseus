@@ -118,7 +118,7 @@ BUILTIN_TOOL_DESCRIPTIONS: Dict[str, str] = {
     "resolve_contact": "Look up a contact's email address by name. Searches CardDAV address book and sent email history. Use when the user says 'message [name]', 'email [name]', or 'send to [name]' without an email address.",
     "manage_contact": "Save / update / delete / list address-book contacts (CardDAV). Use for info about ANOTHER person — name, email, phone, postal address. Args: action=list|add|update|delete, name, email, phones, address, uid (from list). For 'save this for <person>' / address pastes / phone numbers next to a name, this is the right tool — NOT manage_memory. Do NOT use for facts about the USER ('my name is X'); those are manage_memory.",
     "manage_notes": "Create and manage notes and checklists (Google Keep-style). ALWAYS use this for note/todo/checklist/reminder creation — NEVER hit /api/notes via app_api. Accepts natural-language `due_date` like 'tomorrow at 9am' or '11pm today' (parsed in the USER'S timezone). The due_date IS the reminder — it fires a notification at that time, so do NOT also create a calendar event for the same reminder. Set colors, labels, pin, archive. Do NOT use manage_memory for note content.",
-    "manage_tickets": "Manage the Kanban board: list, view, create, update, move, comment on, delete tickets — and hand a ticket to the AI (action='assign_ai', or create with assign_ai=true) so the autonomous pipeline (Formulator → Coder → Reviewer) implements it in the code workspace and drives it to Done; action='stop_ai' stops a running pipeline again. The board has five columns in order — New, Ready, Working, Reviewable, Done — and new tickets start in 'New'. When a ticket arises out of another one, pass parent_id on create to link them. Use this for any board/ticket/card/backlog/column work: move a ticket between columns, leave a comment, read a ticket's full history, or let the AI implement a ticket. NEVER hit /api/tickets via app_api — use this tool. Every change is recorded in the ticket history automatically.",
+    "manage_tickets": "Manage the Kanban board: list, view, create, update, move, comment on, delete tickets — and hand a ticket to the AI (action='assign_ai', or create with assign_ai=true) so the autonomous pipeline (Formulator → Coder → Reviewer) implements it in the code workspace and drives it to Done; action='stop_ai' stops a running pipeline again. The board has five columns in order — New, Ready, Working, Reviewable, Done — and new tickets start in 'New'. When a ticket arises out of another one, pass parent_id on create to link them. Tickets can be bundled into groups (projects/tags) via set_group/list_groups/create_group/update_group/delete_group — a group maps to a subfolder of the code workspace, and the AI pipeline is confined to that folder for the group's tickets (multi-project workspaces). Use this for any board/ticket/card/backlog/column/group/project work: move a ticket between columns, group tickets by project, leave a comment, read a ticket's full history, or let the AI implement a ticket. NEVER hit /api/tickets via app_api — use this tool. Every change is recorded in the ticket history automatically.",
     "manage_calendar": "Calendar event management: list, create, update, delete. Each event can carry a tag/category (event_type — work/personal/health/travel/meal/social/admin/other) and importance (low/normal/high/critical). Resolve today/tomorrow using the Current date and time context, then use ISO datetimes in the user's local wall time; supports all-day events. Use rrule only for explicit recurrence; for update_event pass rrule='' to remove repeats. For event reminders/alarms, pass reminder_minutes; this creates the Notes reminder, so do not also call manage_notes for the same reminder.",
     "download_model": "Download a HuggingFace model to a local or remote server. Specify repo_id (e.g. 'Qwen/Qwen3-8B'), optional server host, and optional include filter for specific files.",
     "serve_model": "Start serving a model with vLLM, SGLang, llama.cpp, Ollama, or Diffusers. cmd MUST start with the binary directly — e.g. `vllm serve /mnt/HADES/models/Qwen3.5-397B-A17B-AWQ --port 8003 --tensor-parallel-size 8 …`. NEVER prefix with `cd …`, `source …`, or chain with `&&`/`||` — those get rejected by the validator. The venv activation (env_prefix) and CUDA env are added automatically from the target host's saved settings. For image/inpainting/diffusion use python3 scripts/diffusion_server.py --model <repo> --port 8100. After launch, call list_served_models for readiness/errors and retry suggestions. If serve_model fails with 'Invalid characters in cmd', simplify to the bare binary + args.",
@@ -333,7 +333,12 @@ class ToolIndex:
         r"\bevery\s+\w+"                                       # every day / dya / morning / monday / 2 hours
         r"|\b(?:daily|nightly|hourly|weekly|monthly)\b"
         r"|\beach\s+(?:day|morning|night|week|hour|evening)\b"
-        r"|\bat\s+\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)\b",  # at 7:30 am / at 7am
+        r"|\bat\s+\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)\b"  # at 7:30 am / at 7am
+        # German: jeden Tag / jede Woche / alle 2 Stunden / täglich / um 7 Uhr
+        r"|\bjede[nrs]?\s+\w+"
+        r"|\balle\s+\d+\s+\w+"
+        r"|\b(?:t[äa]glich|taeglich|st[üu]ndlich|stuendlich|w[öo]chentlich|woechentlich|monatlich|n[äa]chtlich)\b"
+        r"|\bum\s+\d{1,2}(?::\d{2})?\s*uhr\b",
         re.I,
     )
     _WEB_RE = re.compile(
@@ -347,20 +352,45 @@ class ToolIndex:
         # request (e.g. "visit <url> and tell me the title"), force-including the
         # whole email toolset and crowding out the relevant tools — the model then
         # believed it had only email tools and refused web/other tasks (#1707).
-        frozenset({"email", "emails", "mail", "mails", "gmail", "googlemail", "message", "messages", "send", "reply", "replies", "inbox", "unread"}):
+        # NOTE: German "nachrichten" is deliberately absent — it means both
+        # "news" (web) and "messages" (email), and force-including email tools
+        # on news queries recreates #1707. The singular "nachricht" is safe.
+        frozenset({"email", "emails", "mail", "mails", "gmail", "googlemail", "message", "messages", "send", "reply", "replies", "inbox", "unread",
+                   "e-mail", "e-mails", "posteingang", "ungelesen", "ungelesene",
+                   "sende", "senden", "schicke", "schicken", "nachricht"}):
             {"list_email_accounts", "list_emails", "read_email", "send_email", "reply_to_email", "bulk_email", "delete_email", "archive_email", "mark_email_read", "resolve_contact", "ui_control"},
-        frozenset({"calendar", "event", "meeting", "schedule", "appointment"}):
+        frozenset({"calendar", "event", "meeting", "schedule", "appointment",
+                   # German. Compounds listed explicitly: the hint matcher uses
+                   # word boundaries, so "kalender" alone would not fire inside
+                   # "kalendereintrag".
+                   "kalender", "kalendereintrag", "kalendereinträge",
+                   "kalendereintraege", "termin", "termine", "terminen",
+                   "besprechung", "verabredung"}):
             {"manage_calendar"},
         # Detached background `bash` jobs (#!bg): check on / read output / kill.
         frozenset({"background job", "background jobs", "bg job", "bg jobs",
                    "background task", "is the job done", "check the job",
                    "check on that job", "job output", "kill the job",
-                   "kill the background", "stop the background", "running job"}):
+                   "kill the background", "stop the background", "running job",
+                   "hintergrundjob", "hintergrundjobs", "hintergrund-job",
+                   "hintergrundaufgabe", "job im hintergrund",
+                   "ist der job fertig", "job abbrechen", "job beenden",
+                   "laufender job"}):
             {"manage_bg_jobs"},
-        frozenset({"note", "todo", "reminder", "remind", "checklist", "remember to"}):
+        frozenset({"note", "todo", "reminder", "remind", "checklist", "remember to",
+                   "notiz", "notizen", "erinnerung", "erinnerungen",
+                   "erinnere mich", "erinner mich", "checkliste", "checklisten",
+                   "einkaufsliste", "merkzettel", "aufgabenliste", "denk daran"}):
             {"manage_notes"},
+        # Ticket/board nouns are identical in German (Ticket, Board, Kanban,
+        # Backlog); only the extras differ. "karte" (card) is skipped — it
+        # also means map/credit card and would misfire.
         frozenset({"ticket", "tickets", "board", "kanban", "backlog", "column", "card", "cards",
-                   "assign to ai", "ai ticket", "let the ai"}):
+                   "assign to ai", "ai ticket", "let the ai",
+                   "ticket group", "ticket groups", "group tickets", "group the tickets",
+                   "spalte", "an die ki", "der ki zuweisen", "ki übernehmen",
+                   "gruppierung", "gruppierungen", "gruppiere", "ticketgruppe",
+                   "ticket-gruppe", "projektordner"}):
             {"manage_tickets"},
         # Chat/session management. "rename" alone maps to documents below, so a
         # request like "rename the last 12 sessions/chats" needs these session
@@ -371,16 +401,30 @@ class ToolIndex:
                    "rename the chat", "rename my chat", "rename the session",
                    "archive chat", "archive session", "delete chat",
                    "delete session", "fork chat", "fork session",
-                   "name the chats", "name my chats", "rename them"}):
+                   "name the chats", "name my chats", "rename them",
+                   "sitzung", "sitzungen", "meine chats", "chatverlauf",
+                   "chat umbenennen", "chats umbenennen", "session umbenennen",
+                   "benenne den chat", "benenne die chats", "benenne sie um",
+                   "chat löschen", "chat loeschen", "lösche den chat",
+                   "loesche den chat", "chat archivieren",
+                   "archiviere den chat"}):
             {"list_sessions", "manage_session"},
         frozenset({"recurring", "every day", "every hour", "every morning",
                    "every evening", "every night", "every week", "each morning",
                    "daily task", "background task", "scheduled task", "schedule a",
                    "automatically", "auto-summarize", "auto summarize",
                    "cron", "periodically", "on a schedule", "set up a task",
-                   "create a task", "summarize my inbox every", "remind me every"}):
+                   "create a task", "summarize my inbox every", "remind me every",
+                   "jeden tag", "jeden morgen", "jeden abend", "jede nacht",
+                   "jede woche", "jede stunde", "täglich", "taeglich",
+                   "wöchentlich", "woechentlich", "monatlich", "stündlich",
+                   "stuendlich", "regelmäßig", "regelmaessig", "wiederkehrend",
+                   "automatisch", "geplante aufgabe", "erstelle eine aufgabe",
+                   "zeitplan"}):
             {"manage_tasks"},
-        frozenset({"contact", "address", "phone", "who is"}):
+        frozenset({"contact", "address", "phone", "who is",
+                   "kontakt", "kontakte", "adresse", "telefon", "telefonnummer",
+                   "handynummer", "adressbuch", "wer ist"}):
             {"resolve_contact", "manage_contact"},
         frozenset({"save contact", "add contact", "new contact", "update contact",
                    "edit contact", "delete contact", "remove contact",
@@ -396,7 +440,16 @@ class ToolIndex:
                    "save this one for", "save that for",
                    # Postal-address-like signals
                    "postal code", "zip code", "street address",
-                   "mailing address", "their address"}):
+                   "mailing address", "their address",
+                   # German
+                   "kontakt speichern", "kontakt anlegen", "kontakt hinzufügen",
+                   "kontakt hinzufuegen", "neuen kontakt", "neuer kontakt",
+                   "kontakt bearbeiten", "kontakt löschen", "kontakt loeschen",
+                   "zu meinen kontakten", "ins adressbuch", "im adressbuch",
+                   "postleitzahl", "speichere das für", "speichere das fuer",
+                   "speicher das für", "speicher das fuer",
+                   "seine adresse", "ihre adresse", "seine nummer",
+                   "ihre nummer"}):
             {"manage_contact"},
         # "Ask another model" intent → chat_with_model relays to a
         # different model and returns its answer. ask_teacher escalates
@@ -405,18 +458,32 @@ class ToolIndex:
                    "ask minimax", "ask qwen", "ask the", "ask another model",
                    "what does", "what would", "second opinion", "other model",
                    "different model", "compare answers", "compare models",
-                   "delegate to", "have model"}):
+                   "delegate to", "have model",
+                   "frag gpt", "frag claude", "frag gemini", "frag deepseek",
+                   "frag qwen", "frage gpt", "frage claude",
+                   "anderes modell", "ein anderes modell", "zweite meinung",
+                   "zweitmeinung", "vergleiche modelle", "vergleiche antworten",
+                   "was sagt", "was würde", "was wuerde", "delegiere an"}):
             {"chat_with_model", "ask_teacher", "list_models"},
         # Deep research intent (incl. common typo "reserach")
         frozenset({"web search", "search the web", "search online", "look up",
                    "find info online", "find information online",
                    "find info", "find information", "online about",
                    "on the internet", "google", "latest", "current", "news",
-                   "weather", "forecast", "stock price", "price of"}):
+                   "weather", "forecast", "stock price", "price of",
+                   "suche im internet", "suche im web", "suche online",
+                   "such im internet", "websuche", "internetsuche",
+                   "im internet", "schlag nach", "schau nach", "sieh nach",
+                   "aktuell", "aktuelle", "aktuellen", "neueste", "neuesten",
+                   "wetter", "wettervorhersage", "aktienkurs", "preis von",
+                   "was kostet"}):
             {"web_search", "web_fetch"},
         frozenset({"research", "reserach", "reasearch", "look into", "investigate",
                    "deep dive", "deep research", "find out about", "study up on",
-                   "report on", "do research", "look up everything"}):
+                   "report on", "do research", "look up everything",
+                   "recherche", "recherchiere", "recherchieren",
+                   "tiefenrecherche", "untersuche", "nachforschen",
+                   "nachforschungen", "finde alles über", "finde alles ueber"}):
             {"trigger_research"},
         # Settings-change intent — "change my…/set my…/use X for…/turn on…".
         frozenset({"change my", "set my", "use the voice", "change the voice",
@@ -426,27 +493,44 @@ class ToolIndex:
                    "speak faster", "speak slower", "agent timeout", "token budget",
                    "max tool calls", "use this model for", "use that model for",
                    "my settings", "change setting", "change a setting", "set setting",
-                   "preference", "preferences", "configure"}):
+                   "preference", "preferences", "configure",
+                   "einstellung", "einstellungen", "ändere mein", "ändere meine",
+                   "aendere mein", "aendere meine", "stelle ein", "stell ein",
+                   "suchmaschine", "standardmodell", "standard-modell",
+                   "meine stimme", "tts-stimme", "sprich schneller",
+                   "sprich langsamer", "erinnerungskanal", "konfiguriere",
+                   "konfigurieren", "voreinstellung", "voreinstellungen"}):
             {"manage_settings", "ui_control"},
         # API-integration intent → the api_call tool. Mirrors the agent-loop
         # "integrations" domain so api_call still surfaces on the retrieval and
         # keyword-fallback paths (not just the deterministic domain seed) when a
         # user names a connected service.
+        # Service names are identical in German; only the plural differs.
         frozenset({"api_call", "api call", "integration", "integrations",
                    "home assistant", "homeassistant", "miniflux", "gitea",
-                   "linkding", "jellyfin"}):
+                   "linkding", "jellyfin", "integrationen"}):
             {"api_call"},
         # Managing EXISTING research in the Library — open/read/find/delete.
         frozenset({"my research", "the research", "research on", "open research",
                    "read research", "find research", "delete research",
                    "remove research", "list research", "my reports", "the report",
                    "saved research", "research library", "past research",
-                   "research i did", "research about"}):
+                   "research i did", "research about",
+                   "meine recherche", "meine recherchen", "die recherche",
+                   "recherche zu", "recherche über", "recherche ueber",
+                   "öffne die recherche", "oeffne die recherche",
+                   "lösche die recherche", "loesche die recherche",
+                   "gespeicherte recherche", "frühere recherche",
+                   "meine berichte", "der bericht"}):
             {"manage_research", "trigger_research"},
         # Document edit/update intent
         frozenset({"edit", "change", "fix", "rewrite", "update",
                    "replace", "add a", "tweak", "modify", "rename", "paragraph",
-                   "section", "line", "the doc", "the docs", "the document", "the documents", "in the doc", "in the docs", "in document"}):
+                   "section", "line", "the doc", "the docs", "the document", "the documents", "in the doc", "in the docs", "in document",
+                   "bearbeite", "ändere", "aendere", "korrigiere", "überarbeite",
+                   "ueberarbeite", "ersetze", "schreib um", "schreibe um",
+                   "passe an", "benenne um", "umbenennen", "absatz", "abschnitt",
+                   "zeile", "das dokument", "die dokumente", "im dokument"}):
             {"edit_document", "update_document", "create_document", "suggest_document"},
         # Document deletion / management — include generic open/find/read/show
         # verbs + file/doc synonyms so "open my <X>", "find the <X>", "delete
@@ -457,12 +541,26 @@ class ToolIndex:
                    "open the", "open my", "open document", "open doc", "find the",
                    "find my", "find document", "read the", "read my", "show me the",
                    "show my", "the file", "my file", "the report", "the write-up",
-                   "the writeup", "saved document", "in my library", "in the library"}):
+                   "the writeup", "saved document", "in my library", "in the library",
+                   "lösche das dokument", "loesche das dokument",
+                   "dokument löschen", "dokument loeschen", "meine dokumente",
+                   "meine dateien", "liste die dokumente", "dokumente auflisten",
+                   "öffne das", "öffne mein", "öffne meine", "oeffne das",
+                   "oeffne mein", "oeffne meine", "finde das", "finde mein",
+                   "finde meine", "zeig mir das", "zeig mir meine", "zeig meine",
+                   "lies das", "lies mein", "lies meine", "die datei",
+                   "meine datei", "in meiner bibliothek", "in der bibliothek",
+                   "gespeichertes dokument"}):
             {"manage_documents", "edit_document"},
         # Theme / UI control intent
+        # German "thema" (= topic) is deliberately absent — too generic.
         frozenset({"theme", "color scheme", "colors of the ui", "make it dark",
                    "make it light", "make the ui", "switch theme", "change theme",
-                   "dark mode", "light mode", "toggle"}):
+                   "dark mode", "light mode", "toggle",
+                   "farbschema", "dunkelmodus", "dunkler modus", "heller modus",
+                   "mach es dunkel", "mach es hell", "mach die ui",
+                   "dunkles design", "helles design", "design ändern",
+                   "design aendern", "wechsle das design"}):
             {"ui_control"},
         # Cookbook / model serving intent — user says "kill cookbook",
         # "stop the model", "what's running", etc.
@@ -471,28 +569,44 @@ class ToolIndex:
                    "what's running", "what is running", "whats running",
                    "running models", "running model", "running server",
                    "shut down vllm", "shutdown vllm", "stop vllm",
-                   "stop serving", "kill serve", "cancel serve"}):
+                   "stop serving", "kill serve", "cancel serve",
+                   "was läuft", "was laeuft", "welche modelle laufen",
+                   "laufende modelle", "laufendes modell", "läuft gerade",
+                   "laeuft gerade", "stoppe das modell", "beende das modell",
+                   "modell stoppen", "modell beenden", "modell anhalten"}):
             {"list_served_models", "stop_served_model"},
         # Cookbook serve / launch / preset / server selection
         frozenset({"serve", "launch", "spin up", "start the model", "run the model",
                    "preset", "presets", "which server", "what servers",
-                   "gpu box", "cookbook server", "vllm", "on the server", "on the gpu"}):
+                   "gpu box", "cookbook server", "vllm", "on the server", "on the gpu",
+                   "starte das modell", "modell starten", "starte den server",
+                   "hochfahren", "welcher server", "welche server",
+                   "auf dem server", "auf der gpu", "gpu-box"}):
             {"serve_preset", "serve_model", "list_serve_presets",
              "list_cookbook_servers", "list_cached_models"},
         # Cookbook downloads
         frozenset({"download", "downloading", "downloads",
                    "cancel download", "stop download", "kill download",
-                   "what's downloading", "download progress", "pull model", "grab model"}):
+                   "what's downloading", "download progress", "pull model", "grab model",
+                   "herunterladen", "runterladen", "lädt herunter",
+                   "laedt herunter", "download abbrechen", "was lädt",
+                   "was laedt", "ladefortschritt"}):
             {"list_downloads", "cancel_download", "download_model",
              "list_cookbook_servers"},
         # HuggingFace search + cached model browse
         frozenset({"huggingface", "hugging face", "hf search",
                    "find a model", "search models", "search for a model",
-                   "models for", "best model for"}):
+                   "models for", "best model for",
+                   "finde ein modell", "suche ein modell", "such ein modell",
+                   "modell suchen", "modelle für", "modelle fuer",
+                   "bestes modell für", "bestes modell fuer"}):
             {"search_hf_models", "list_cached_models"},
         frozenset({"cached models", "list models", "my models",
                    "what models do i have", "is it downloaded",
-                   "do i have", "already downloaded", "on disk"}):
+                   "do i have", "already downloaded", "on disk",
+                   "meine modelle", "welche modelle habe ich", "lokale modelle",
+                   "ist es heruntergeladen", "bereits heruntergeladen",
+                   "schon heruntergeladen", "auf der festplatte"}):
             {"list_cached_models", "search_hf_models"},
         # Tool on/off / panel open intent — user says "turn off shell",
         # "disable search", "open library", "show gallery", etc.
@@ -505,11 +619,31 @@ class ToolIndex:
                    "open skills", "open notes", "open chats", "open sessions",
                    "show library", "show gallery", "show inbox", "show settings",
                    "show memory", "show memories", "show skills", "show notes",
-                   "show chats", "show sessions", "show documents"}):
+                   "show chats", "show sessions", "show documents",
+                   # "schalte" bare: German separable verbs split as
+                   # "schalte die Websuche aus", so "schalte aus" alone
+                   # misses the common phrasing.
+                   "schalte", "schalt",
+                   "schalte aus", "schalte ein", "ausschalten", "einschalten",
+                   "abschalten", "deaktiviere", "deaktivieren", "aktiviere",
+                   "aktivieren", "inkognito", "modell wechseln",
+                   "wechsle das modell", "agentenmodus", "agent-modus",
+                   "chatmodus", "chat-modus",
+                   "öffne die bibliothek", "oeffne die bibliothek",
+                   "öffne die galerie", "oeffne die galerie",
+                   "öffne die einstellungen", "oeffne die einstellungen",
+                   "öffne den posteingang", "öffne die notizen", "öffne notizen",
+                   "zeig die galerie", "zeige die galerie",
+                   "zeig die bibliothek", "zeig die einstellungen"}):
             {"ui_control"},
         # Document creation intent
         frozenset({"write a", "create a doc", "draft", "compose", "poem", "story",
-                   "essay", "outline", "letter"}):
+                   "essay", "outline", "letter",
+                   "schreibe ein", "schreibe eine", "schreib ein", "schreib eine",
+                   "schreib mir", "schreibe mir", "erstelle ein dokument",
+                   "erstelle eine", "verfasse", "entwurf", "gedicht",
+                   "geschichte", "aufsatz", "gliederung", "brief",
+                   "anschreiben"}):
             {"create_document", "edit_document", "update_document"},
     }
 
