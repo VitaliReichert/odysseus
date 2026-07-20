@@ -1100,6 +1100,30 @@ def _migrate_add_pipeline_state_column():
             pass
 
 
+def _migrate_add_ticket_parent_id_column():
+    """Add parent_id column to tickets if it doesn't exist (ticket linking)."""
+    import sqlite3
+    db_path = DATABASE_URL.replace("sqlite:///", "")
+    if not os.path.exists(db_path):
+        return
+    conn = None
+    try:
+        conn = sqlite3.connect(db_path)
+        cursor = conn.execute("PRAGMA table_info(tickets)")
+        columns = [row[1] for row in cursor.fetchall()]
+        if columns and "parent_id" not in columns:
+            conn.execute("ALTER TABLE tickets ADD COLUMN parent_id TEXT")
+            conn.commit()
+            logging.getLogger(__name__).info("Migrated: added 'parent_id' column to tickets")
+    except Exception as e:
+        logging.getLogger(__name__).warning(f"parent_id migration failed: {e}")
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 def _migrate_add_provider_auth_expires_at_column():
     """Add expires_at to provider_auth_sessions (Claude subscription OAuth)."""
     import sqlite3
@@ -1803,6 +1827,9 @@ class Ticket(TimestampMixin, Base):
     labels      = Column(Text, nullable=True)                  # JSON string list of label strings
     source      = Column(String, default="user")              # "user" or "agent"
     session_id  = Column(String, nullable=True)
+    # Ticket this one originated from (reviewer follow-up, split-off idea, …).
+    # A soft reference like owner (NOT an FK): deleting the parent keeps children.
+    parent_id   = Column(String, nullable=True, index=True)
     # Chat session spawned when an AI is asked to work a ticket (future use).
     agent_session_id = Column(String, nullable=True)
     # JSON blob driving the "Assign to AI" pipeline (src/ticket_pipeline.py):
@@ -2079,6 +2106,7 @@ def init_db():
     _migrate_encrypt_endpoint_keys()
     _migrate_backfill_task_folders()
     _migrate_add_pipeline_state_column()
+    _migrate_add_ticket_parent_id_column()
 
 
 def _migrate_backfill_task_folders():

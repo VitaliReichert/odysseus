@@ -154,6 +154,16 @@ async function _assignAI(id) {
   return data;
 }
 
+async function _stopAI(id) {
+  const res = await fetch(`${API_BASE}/api/tickets/${id}/stop-ai`, {
+    method: 'POST', credentials: 'same-origin',
+  });
+  let data = {};
+  try { data = await res.json(); } catch (e) { /* empty body */ }
+  if (!res.ok) throw new Error(data.detail || data.error || ('HTTP ' + res.status));
+  return data;
+}
+
 // ---------------------------------------------------------------------------
 // Styles (injected once; token-driven so themes apply automatically)
 // ---------------------------------------------------------------------------
@@ -281,6 +291,12 @@ function _injectStyles() {
   .board-md-edit:hover { opacity: 1; }
   .board-comment-del { margin-left: auto; cursor: pointer; opacity: 0.4; background: none; border: none; color: var(--fg); font-size: 13px; }
   .board-comment-del:hover { opacity: 1; color: var(--red); }
+  .board-links { display: flex; flex-direction: column; gap: 6px; }
+  .board-link-row { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 8px;
+                    background: color-mix(in srgb, var(--fg) 2%, transparent); cursor: pointer; transition: border-color .12s; }
+  .board-link-row:hover { border-color: color-mix(in srgb, var(--fg) 30%, transparent); }
+  .board-link-kind { font-size: 10px; opacity: 0.6; white-space: nowrap; }
+  .board-link-title { font-size: 12.5px; flex: 1; word-break: break-word; }
   .board-history { display: flex; flex-direction: column; gap: 6px; }
   .board-hist-row { font-size: 11.5px; opacity: 0.75; display: flex; gap: 6px; }
   .board-hist-dot { color: var(--accent, var(--red)); }
@@ -563,6 +579,8 @@ function _detailSignature(t) {
     ti: t.title || '', de: t.description || '',
     n: comments.length, lc: last ? (last.id || last.created_at || '') : '',
     ps: ps ? [ps.status || '', ps.stage || ''] : null,
+    lk: [t.parent ? t.parent.id : '',
+         (t.children || []).map(c => c.id + (c.status || '')).join(',')],
   });
 }
 
@@ -574,7 +592,9 @@ function _pipelineState(t) {
 
 function _isAiRunning(t) {
   const ps = _pipelineState(t);
-  return !!(ps && ps.status === 'running');
+  // 'queued' counts as running: the stage task starts moments later and the
+  // detail poll / stop button must already work in that window.
+  return !!(ps && (ps.status === 'running' || ps.status === 'queued'));
 }
 
 function _cardHtml(t) {
@@ -775,19 +795,24 @@ function _aiSectionHtml(t) {
       <div class="board-ai-box" id="bd-ai-box">
         <span class="board-ai-pill"><span class="board-ai-dot"></span>✦ AI working…</span>
         <span class="board-card-meta" id="bd-ai-status">Stage: ${stage}</span>
+        <span style="flex:1"></span>
+        <button class="board-btn" id="bd-stop-ai" title="Stop the AI pipeline for this ticket">⏹ Stop</button>
       </div>`;
   }
-  // Show assign button only for a fresh New ticket that is not already enrolled.
-  if (t.status === 'New' && !ps) {
+  // Show the assign button for any New ticket that is not currently running —
+  // including one whose earlier run was stopped or errored (re-assign).
+  if (t.status === 'New') {
     return `
       <div class="board-ai-box" id="bd-ai-box">
         <button class="board-btn" id="bd-assign-ai" title="Assign the AI pipeline to this ticket">✦ Assign to AI</button>
-        <span class="board-card-meta" id="bd-ai-status"></span>
+        <span class="board-card-meta" id="bd-ai-status">${ps && ps.status === 'stopped' ? '⏹ previous run stopped' : ''}</span>
       </div>`;
   }
   // Enrolled but not currently running → surface the parked/errored/finished state.
   if (ps && ps.status && ps.status !== 'done') {
-    const label = ps.status === 'error' ? '⚠️ AI stopped' : `✦ AI: ${_esc(ps.status)}`;
+    const label = ps.status === 'error' ? '⚠️ AI stopped'
+      : ps.status === 'stopped' ? '⏹ AI stopped by user'
+      : `✦ AI: ${_esc(ps.status)}`;
     const detail = ps.stage ? ` (${_esc(ps.stage)})` : '';
     return `
       <div class="board-ai-box" id="bd-ai-box">
@@ -839,6 +864,7 @@ function _detailHtml(t) {
         </div>
 
         ${_aiSectionHtml(t)}
+        ${_linkedHtml(t)}
 
         <div class="board-section-title">Comments</div>
         <div id="bd-comments">${comments}</div>
@@ -850,6 +876,26 @@ function _detailHtml(t) {
         <div class="board-section-title">History</div>
         <div class="board-history" id="bd-history">${history}</div>
       </div>
+    </div>`;
+}
+
+// Linked tickets: the origin this ticket came from + follow-ups derived from it.
+function _linkedHtml(t) {
+  const parent = t.parent;
+  const children = t.children || [];
+  if (!parent && !children.length) return '';
+  let rows = '';
+  if (parent) rows += _linkRowHtml(parent, '↑ origin');
+  for (const c of children) rows += _linkRowHtml(c, '↳ follow-up');
+  return `<div class="board-section-title">Linked tickets</div><div class="board-links" id="bd-links">${rows}</div>`;
+}
+
+function _linkRowHtml(l, kind) {
+  return `
+    <div class="board-link-row" data-id="${_esc(l.id)}" title="Open ticket">
+      <span class="board-link-kind">${_esc(kind)}</span>
+      <span class="board-link-title">${_esc(l.title || 'Untitled')}</span>
+      <span class="board-chip">${_esc(l.status || '')}</span>
     </div>`;
 }
 
@@ -872,6 +918,7 @@ function _historyHtml(e) {
     case 'moved': label = `moved <b>${_esc(e.from_value || '')}</b> → <b>${_esc(e.to_value || '')}</b>`; break;
     case 'edited': label = `edited <b>${_esc(e.field || '')}</b>${e.to_value ? ` to “${_esc(e.to_value)}”` : ''}`; break;
     case 'commented': label = 'added a comment'; break;
+    case 'linked': label = `linked ${_esc(e.field || 'ticket')} <b>${_esc((e.to_value || '').slice(0, 8))}</b>`; break;
     default: label = _esc(e.event_type);
   }
   const who = e.actor ? _esc(e.actor) : 'someone';
@@ -981,6 +1028,29 @@ function _bindDetailEvents(modal, data) {
       }
     });
   }
+
+  const stopBtn = modal.querySelector('#bd-stop-ai');
+  if (stopBtn) {
+    stopBtn.addEventListener('click', async () => {
+      stopBtn.disabled = true;
+      stopBtn.textContent = 'Stopping…';
+      try {
+        await _stopAI(id);
+        await _fetchTickets();
+        if (document.getElementById(MODAL_ID)) _renderBoard();
+        _reloadDetail(id);
+      } catch (e) {
+        stopBtn.disabled = false;
+        stopBtn.textContent = '⏹ Stop';
+        _toast('Failed to stop the AI: ' + (e && e.message ? e.message : 'unknown'));
+      }
+    });
+  }
+
+  // Linked tickets → jump to the linked ticket's detail view.
+  modal.querySelectorAll('.board-link-row').forEach(row => {
+    row.addEventListener('click', () => { _openDetail(row.dataset.id); });
+  });
 
   // Keep the detail view live while the pipeline runs.
   if (_isAiRunning(data)) _scheduleAiPoll(id);
@@ -1106,11 +1176,53 @@ async function _reloadDetail(id) {
 }
 
 // ---------------------------------------------------------------------------
+// Deep links — open a specific ticket from anywhere (chat links, URL hash)
+// ---------------------------------------------------------------------------
+
+// Resolve a full id or unique prefix (with or without dashes) to a ticket.
+function _resolveTicket(idOrPrefix) {
+  const p = String(idOrPrefix || '').trim().toLowerCase();
+  if (!p) return null;
+  const bare = p.replace(/-/g, '');
+  const matches = _tickets.filter(t => {
+    const id = String(t.id || '').toLowerCase();
+    return id.startsWith(p) || id.replace(/-/g, '').startsWith(bare);
+  });
+  if (matches.length === 1) return matches[0];
+  return matches.find(t => String(t.id).toLowerCase() === p) || null;
+}
+
+// Open the board (if needed) and the given ticket's detail dialog. Accepts a
+// full ticket id or any unique prefix (agents link tickets as #ticket-<8 chars>).
+export async function openTicket(idOrPrefix) {
+  openPanel();
+  await _fetchTickets();
+  if (document.getElementById(MODAL_ID)) _renderBoard();
+  const t = _resolveTicket(idOrPrefix);
+  if (!t) { _toast('Ticket not found: ' + idOrPrefix); return; }
+  await _openDetail(t.id);
+}
+
+// Page-load / hashchange deep links: /#ticket-<id> and /#open=board&ticket=<id>
+// (the module is imported eagerly by app.js, so this runs on startup). The
+// hash is consumed so a reload doesn't reopen the ticket forever.
+function _maybeOpenFromHash() {
+  const h = window.location.hash || '';
+  const m = h.match(/^#ticket-([\w-]+)$/) || h.match(/^#open=board&ticket=([^&]+)$/);
+  if (!m) return;
+  const id = decodeURIComponent(m[1]);
+  try { history.replaceState(null, '', window.location.pathname + window.location.search); } catch (_) {}
+  openTicket(id);
+}
+window.addEventListener('hashchange', _maybeOpenFromHash);
+_maybeOpenFromHash();
+
+// ---------------------------------------------------------------------------
 // Exports
 // ---------------------------------------------------------------------------
 
 const boardModule = {
-  openPanel, closePanel, togglePanel, isPanelOpen, refresh,
+  openPanel, closePanel, togglePanel, isPanelOpen, refresh, openTicket,
   openBoard: openPanel, closeBoard: closePanel, isBoardOpen: isPanelOpen,
 };
 export default boardModule;

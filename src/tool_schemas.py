@@ -616,14 +616,14 @@ FUNCTION_TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "manage_tickets",
-            "description": "Manage Kanban board tickets: list, view, create, update, move, comment, delete, assign_ai. The board has five fixed columns in order: New, Ready, Working, Reviewable, Done. New tickets start in 'New'. Use list to see the whole board (grouped by column), view with a ticket id (8-char prefix is fine) for full detail including comments and history, create to add a ticket, move to change its column, comment to leave a note on it, and update to change title/description/priority/assignee. action='assign_ai' hands a ticket in 'New' to the autonomous AI pipeline (Formulator → Coder → Reviewer) which implements it in the configured code workspace and drives it to Done on its own; on create, set assign_ai=true to create the ticket and hand it off in one step. Every change is recorded in the ticket's history automatically.",
+            "description": "Manage Kanban board tickets: list, view, create, update, move, comment, delete, assign_ai, stop_ai. The board has five fixed columns in order: New, Ready, Working, Reviewable, Done. New tickets start in 'New'. Use list to see the whole board (grouped by column), view with a ticket id (8-char prefix is fine) for full detail including comments and history, create to add a ticket, move to change its column, comment to leave a note on it, and update to change title/description/priority/assignee. action='assign_ai' hands a ticket in 'New' to the autonomous AI pipeline (Formulator → Coder → Reviewer) which implements it in the configured code workspace and drives it to Done on its own; on create, set assign_ai=true to create the ticket and hand it off in one step. action='stop_ai' stops a running AI pipeline on a ticket. When a new ticket arises out of an existing one (follow-up idea, split-off subtask), pass parent_id on create to link the two tickets. Every change is recorded in the ticket's history automatically.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {"type": "string",
-                               "enum": ["list", "view", "create", "update", "move", "comment", "assign_ai", "delete"],
+                               "enum": ["list", "view", "create", "update", "move", "comment", "assign_ai", "stop_ai", "delete"],
                                "description": "The action to perform"},
-                    "id": {"type": "string", "description": "Ticket id (for view/update/move/comment/assign_ai/delete). Copy it EXACTLY as shown by list (8-char form) or view/create (full id) — any unique prefix of the full id works, but never guess or retype ids from memory."},
+                    "id": {"type": "string", "description": "Ticket id (for view/update/move/comment/assign_ai/stop_ai/delete). Copy it EXACTLY as shown by list (8-char form) or view/create (full id) — any unique prefix of the full id works, but never guess or retype ids from memory."},
                     "title": {"type": "string", "description": "Ticket title (for create/update)"},
                     "description": {"type": "string", "description": "Ticket description / body (for create/update)"},
                     "status": {"type": "string",
@@ -633,7 +633,8 @@ FUNCTION_TOOL_SCHEMAS = [
                                  "description": "Optional priority (for create/update)"},
                     "assignee": {"type": "string", "description": "Optional assignee name (for create/update)"},
                     "comment": {"type": "string", "description": "Comment body (for action='comment')"},
-                    "assign_ai": {"type": "boolean", "description": "For create: hand the new ticket straight to the AI pipeline after creating it (only valid while it is in 'New'). The AI then formulates, implements, and reviews it autonomously."}
+                    "assign_ai": {"type": "boolean", "description": "For create: hand the new ticket straight to the AI pipeline after creating it (only valid while it is in 'New'). The AI then formulates, implements, and reviews it autonomously."},
+                    "parent_id": {"type": "string", "description": "For create/update: id (or unique prefix) of the ticket this one originated from. Links the two tickets — this one shows the origin, the origin lists it as a follow-up. Use whenever a ticket is spun off from an existing one (or to link two existing tickets via update)."}
                 },
                 "required": ["action"]
             }

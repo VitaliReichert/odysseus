@@ -42,6 +42,8 @@ async def do_manage_tickets(content: str, owner: Optional[str] = None) -> Dict:
         "show": "view", "get": "view",
         "assign": "assign_ai", "assign_to_ai": "assign_ai", "hand_to_ai": "assign_ai",
         "start_ai": "assign_ai", "run_ai": "assign_ai", "ai": "assign_ai",
+        "stop": "stop_ai", "cancel": "stop_ai", "cancel_ai": "stop_ai",
+        "stop_pipeline": "stop_ai", "abort": "stop_ai", "unassign": "stop_ai",
         "set_status": "move", "change_status": "move", "update_status": "move",
         "set_column": "move", "transition": "move",
     }
@@ -111,6 +113,14 @@ async def do_manage_tickets(content: str, owner: Optional[str] = None) -> Dict:
             f"**{t.title or '(untitled)'}** [{t.id[:8]}]",
             f"Column: {t.status} · Priority: {t.priority or '—'} · Assignee: {t.assignee or '—'}",
         ]
+        if getattr(t, "parent_id", None):
+            p = db.query(Ticket).filter(Ticket.id == t.parent_id).first()
+            if p:
+                lines.append(f"Origin ticket: [{p.id[:8]}] {p.title or '(untitled)'} ({p.status})")
+        children = db.query(Ticket).filter(Ticket.parent_id == t.id).all()
+        if children:
+            lines.append("Linked follow-ups: " + "; ".join(
+                f"[{c.id[:8]}] {c.title or '(untitled)'} ({c.status})" for c in children))
         if t.description:
             lines.append("\n" + t.description)
         comments = (
@@ -140,6 +150,8 @@ async def do_manage_tickets(content: str, owner: Optional[str] = None) -> Dict:
                     desc = f"edited {e.field}"
                 elif e.event_type == "commented":
                     desc = "commented"
+                elif e.event_type == "linked":
+                    desc = f"linked {e.field or 'ticket'} [{(e.to_value or '')[:8]}]"
                 else:
                     desc = e.event_type
                 lines.append(f"- {e.actor or '?'}: {desc}")
@@ -191,6 +203,14 @@ async def do_manage_tickets(content: str, owner: Optional[str] = None) -> Dict:
             if not title:
                 return {"error": "A title is required to create a ticket", "exit_code": 1}
             status = args.get("status") if args.get("status") in TICKET_STATUSES else "New"
+            # Optional origin link (this ticket arose out of another one).
+            parent = None
+            pid = (args.get("parent_id") or args.get("parent") or args.get("from_ticket")
+                   or args.get("origin_ticket") or args.get("related_to"))
+            if pid:
+                parent, perr = _resolve(pid)
+                if perr:
+                    return perr
             cnt = db.query(_func.count(Ticket.id)).filter(Ticket.status == status)
             if owner is not None:
                 cnt = cnt.filter(Ticket.owner == owner)
@@ -206,11 +226,17 @@ async def do_manage_tickets(content: str, owner: Optional[str] = None) -> Dict:
                 assignee=args.get("assignee"),
                 source="agent",
                 session_id=args.get("session_id"),
+                parent_id=parent.id if parent else None,
             )
             db.add(t)
             _log_event(db, t.id, "created", actor, to_value=status)
+            if parent:
+                _log_event(db, t.id, "linked", actor, field="parent", to_value=parent.id)
+                _log_event(db, parent.id, "linked", actor, field="child", to_value=t.id)
             db.commit()
             msg = f"Ticket created: \"{title}\" in {status} (id: {t.id[:8]})"
+            if parent:
+                msg += f", linked to origin ticket \"{parent.title or '(untitled)'}\" [{parent.id[:8]}]"
             if args.get("assign_ai"):
                 ai = await _hand_to_ai(t)
                 if ai.get("exit_code") == 0:
@@ -234,6 +260,18 @@ async def do_manage_tickets(content: str, owner: Optional[str] = None) -> Dict:
                     _log_event(db, t.id, "edited", actor, field=field,
                                from_value=str(getattr(t, field) or ""), to_value=str(args[field]))
                     setattr(t, field, args[field])
+                    changed = True
+            # Link to an origin ticket after the fact.
+            pid = (args.get("parent_id") or args.get("parent") or args.get("from_ticket")
+                   or args.get("origin_ticket") or args.get("related_to"))
+            if pid:
+                parent, perr = _resolve(pid)
+                if perr:
+                    return perr
+                if parent.id != t.id and (getattr(t, "parent_id", None) or None) != parent.id:
+                    _log_event(db, t.id, "linked", actor, field="parent", to_value=parent.id)
+                    _log_event(db, parent.id, "linked", actor, field="child", to_value=t.id)
+                    t.parent_id = parent.id
                     changed = True
             if not changed:
                 return {"response": "No changes applied.", "exit_code": 0}
@@ -278,6 +316,15 @@ async def do_manage_tickets(content: str, owner: Optional[str] = None) -> Dict:
                 return err
             return await _hand_to_ai(t)
 
+        elif action == "stop_ai":
+            t, err = _resolve(args.get("id", ""))
+            if err:
+                return err
+            from src.ticket_pipeline import stop as stop_pipeline
+            if await stop_pipeline(t.id, owner):
+                return {"response": f"AI pipeline for \"{t.title}\" stopped.", "exit_code": 0}
+            return {"error": "No AI pipeline is running for this ticket.", "exit_code": 1}
+
         elif action == "delete":
             t, err = _resolve(args.get("id", ""))
             if err:
@@ -289,7 +336,7 @@ async def do_manage_tickets(content: str, owner: Optional[str] = None) -> Dict:
 
         else:
             return {
-                "error": f"Unknown action: {action}. Use list/view/create/update/move/comment/assign_ai/delete",
+                "error": f"Unknown action: {action}. Use list/view/create/update/move/comment/assign_ai/stop_ai/delete",
                 "exit_code": 1,
             }
     except Exception as e:

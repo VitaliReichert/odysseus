@@ -7,8 +7,8 @@ function clearFreshComposerRestore() {
   const msgInput = document.getElementById('message');
   if (!msgInput) return;
   const hash = window.location.hash || '';
-  const isEntityHash = /^#(?:document|note|image|email|event|task|skill|research)-/.test(hash)
-    || /^#open=notes&note=/.test(hash);
+  const isEntityHash = /^#(?:document|note|image|email|event|task|skill|research|ticket)-/.test(hash)
+    || /^#open=notes&note=/.test(hash) || /^#open=board&ticket=/.test(hash);
   const hasSessionTarget = !!((hash && !isEntityHash) || Storage.get('lastSessionId'));
   if (hasSessionTarget) return;
   if (msgInput.value) {

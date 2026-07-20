@@ -1169,10 +1169,14 @@ document.addEventListener('click', function(e) {
     }
   } catch (_) {}
   if (!href.startsWith('#')) return;
-  let m = href.match(/^#(session|document|note|image|email|event|task|skill|research)-(.+)$/);
+  let m = href.match(/^#(session|document|note|image|email|event|task|skill|research|ticket)-(.+)$/);
   if (!m) {
     const noteOpen = href.match(/^#open=notes&note=([^&]+)/);
     if (noteOpen) m = ['note', 'note', decodeURIComponent(noteOpen[1])];
+  }
+  if (!m) {
+    const ticketOpen = href.match(/^#open=board&ticket=([^&]+)/);
+    if (ticketOpen) m = ['ticket', 'ticket', decodeURIComponent(ticketOpen[1])];
   }
   if (!m) {
     const bareSession = href.match(/^#([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i);
@@ -1234,6 +1238,16 @@ document.addEventListener('click', function(e) {
       if (open) open(id);
       else { const b = document.getElementById('tasks-btn'); if (b) b.click(); }
     }).catch(() => { const b = document.getElementById('tasks-btn'); if (b) b.click(); });
+  } else if (kind === 'ticket') {
+    import('./board.js').then(mod => {
+      const open = mod.openTicket || (mod.default && mod.default.openTicket);
+      if (open) open(id);
+      try {
+        if (/^#(?:ticket-|open=board&ticket=)/.test(window.location.hash || '')) {
+          history.replaceState(null, '', window.location.pathname + window.location.search);
+        }
+      } catch (_) {}
+    }).catch(() => {});
   } else if (kind === 'skill') {
     import('./skills.js').then(mod => {
       const open = mod.openSkill || (mod.default && mod.default.openSkill);

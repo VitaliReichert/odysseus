@@ -40,6 +40,7 @@ class TicketCreate(BaseModel):
     labels: Optional[list] = None
     source: str = "user"
     session_id: Optional[str] = None
+    parent_id: Optional[str] = None         # ticket this one originated from
 
 
 class TicketUpdate(BaseModel):
@@ -50,6 +51,7 @@ class TicketUpdate(BaseModel):
     assignee: Optional[str] = None
     labels: Optional[list] = None
     agent_session_id: Optional[str] = None
+    parent_id: Optional[str] = None         # set to "" to unlink
 
 
 class MoveRequest(BaseModel):
@@ -97,10 +99,13 @@ def _ticket_to_dict(t: Ticket, comment_count: Optional[int] = None) -> Dict[str,
         "labels": labels,
         "source": t.source,
         "session_id": t.session_id,
+        "parent_id": getattr(t, "parent_id", None),
         "agent_session_id": getattr(t, "agent_session_id", None),
         "pipeline_state": pipeline_state,
-        "created_at": t.created_at.isoformat() if t.created_at else None,
-        "updated_at": t.updated_at.isoformat() if t.updated_at else None,
+        # Timestamps are stored as naive UTC (utcnow_naive) — append "Z" so the
+        # browser parses them as UTC, matching task/document/assistant routes.
+        "created_at": t.created_at.isoformat() + "Z" if t.created_at else None,
+        "updated_at": t.updated_at.isoformat() + "Z" if t.updated_at else None,
     }
     if comment_count is not None:
         d["comment_count"] = comment_count
@@ -113,7 +118,7 @@ def _comment_to_dict(c: TicketComment) -> Dict[str, Any]:
         "ticket_id": c.ticket_id,
         "author": c.author,
         "body": c.body,
-        "created_at": c.created_at.isoformat() if c.created_at else None,
+        "created_at": c.created_at.isoformat() + "Z" if c.created_at else None,
     }
 
 
@@ -126,7 +131,7 @@ def _event_to_dict(e: TicketEvent) -> Dict[str, Any]:
         "from_value": e.from_value,
         "to_value": e.to_value,
         "actor": e.actor,
-        "created_at": e.created_at.isoformat() if e.created_at else None,
+        "created_at": e.created_at.isoformat() + "Z" if e.created_at else None,
     }
 
 
@@ -213,6 +218,13 @@ def setup_ticket_routes(task_scheduler=None, upload_handler=None):
             if user is not None:
                 existing = existing.filter(Ticket.owner == user)
             position = existing.scalar() or 0
+            # Optional origin link — silently dropped if the parent doesn't
+            # exist (or belongs to someone else) so a stale id can't 404 a create.
+            parent = None
+            if body.parent_id:
+                parent = db.query(Ticket).filter(Ticket.id == body.parent_id).first()
+                if parent and user is not None and parent.owner != user:
+                    parent = None
             ticket = Ticket(
                 id=str(uuid.uuid4()),
                 owner=user,
@@ -225,9 +237,13 @@ def setup_ticket_routes(task_scheduler=None, upload_handler=None):
                 labels=json.dumps(body.labels) if body.labels is not None else None,
                 source=body.source or "user",
                 session_id=body.session_id,
+                parent_id=parent.id if parent else None,
             )
             db.add(ticket)
             _log_event(db, ticket.id, "created", user, to_value=status)
+            if parent:
+                _log_event(db, ticket.id, "linked", user, field="parent", to_value=parent.id)
+                _log_event(db, parent.id, "linked", user, field="child", to_value=ticket.id)
             db.commit()
             db.refresh(ticket)
             return _ticket_to_dict(ticket, comment_count=0)
@@ -255,6 +271,20 @@ def setup_ticket_routes(task_scheduler=None, upload_handler=None):
             data = _ticket_to_dict(t, comment_count=len(comments))
             data["comments"] = [_comment_to_dict(c) for c in comments]
             data["history"] = [_event_to_dict(e) for e in events]
+            # Linked tickets: the origin this one came from + follow-ups derived from it.
+            parent = None
+            if getattr(t, "parent_id", None):
+                p = db.query(Ticket).filter(Ticket.id == t.parent_id).first()
+                if p and (user is None or p.owner == user):
+                    parent = {"id": p.id, "title": p.title, "status": p.status}
+            children_q = db.query(Ticket).filter(Ticket.parent_id == t.id)
+            if user is not None:
+                children_q = children_q.filter(Ticket.owner == user)
+            data["parent"] = parent
+            data["children"] = [
+                {"id": c.id, "title": c.title, "status": c.status}
+                for c in children_q.order_by(Ticket.created_at.asc()).all()
+            ]
             return data
         finally:
             db.close()
@@ -285,6 +315,20 @@ def setup_ticket_routes(task_scheduler=None, upload_handler=None):
                 t.labels = json.dumps(body.labels)
             if body.agent_session_id is not None:
                 t.agent_session_id = body.agent_session_id
+            if body.parent_id is not None:
+                new_pid = (body.parent_id or "").strip() or None
+                if new_pid != (getattr(t, "parent_id", None) or None):
+                    if new_pid:
+                        p = db.query(Ticket).filter(Ticket.id == new_pid).first()
+                        if not p or (user is not None and p.owner != user) or p.id == t.id:
+                            raise HTTPException(400, "Parent ticket not found")
+                        _log_event(db, t.id, "linked", user, field="parent", to_value=p.id)
+                        _log_event(db, p.id, "linked", user, field="child", to_value=t.id)
+                        t.parent_id = p.id
+                    else:
+                        _log_event(db, t.id, "linked", user, field="parent",
+                                   from_value=t.parent_id, to_value=None)
+                        t.parent_id = None
 
             # Status changes through PUT are treated as a move to the end of the
             # target column (drag-and-drop uses the dedicated /move endpoint).
@@ -364,6 +408,22 @@ def setup_ticket_routes(task_scheduler=None, upload_handler=None):
                 status_code=429,
             )
         return JSONResponse({"ok": True, "stage": "formulator"}, status_code=202)
+
+    @router.post("/{ticket_id}/stop-ai")
+    async def stop_ai(request: Request, ticket_id: str):
+        """Stop the AI pipeline for a ticket (cancels the in-flight stage)."""
+        user = _owner(request)
+        db = SessionLocal()
+        try:
+            _get_owned(db, ticket_id, user)
+        finally:
+            db.close()
+
+        from src.ticket_pipeline import stop as stop_pipeline
+        stopped = await stop_pipeline(ticket_id, user)
+        if not stopped:
+            raise HTTPException(409, "No AI pipeline is running for this ticket.")
+        return {"ok": True}
 
     @router.post("/reorder")
     def reorder_tickets(request: Request, body: ReorderRequest):

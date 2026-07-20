@@ -145,6 +145,7 @@ _active: Set[str] = set()                 # ticket_ids with a stage in flight
 _active_lock = asyncio.Lock()
 _model_sem = asyncio.Semaphore(1)         # one model-backed run at a time
 _bg_tasks: Set[asyncio.Task] = set()      # strong refs so tasks aren't GC'd mid-run
+_pipeline_tasks: Dict[str, asyncio.Task] = {}   # ticket_id -> its running pipeline task (for stop())
 
 
 def _spawn(coro) -> asyncio.Task:
@@ -554,8 +555,10 @@ def _resolve_stage(stage: str, owner: Optional[str]) -> Optional[Tuple[str, str,
 
 # ── Child ticket creation (reviewer EXTRA ideas) ─────────────────────────────
 def _create_child_ticket(owner: Optional[str], title: str, root_id: str, depth: int,
-                         parent_title: str = "") -> Tuple[str, bool]:
-    """Create a follow-up ticket in New (source=agent). Returns (id, enrolled)."""
+                         parent_title: str = "", parent_id: Optional[str] = None) -> Tuple[str, bool]:
+    """Create a follow-up ticket in New (source=agent), linked to its origin ticket.
+
+    Returns (id, enrolled)."""
     from core.database import SessionLocal, Ticket
     from sqlalchemy import func as _func
     from routes.ticket_routes import _log_event
@@ -582,9 +585,13 @@ def _create_child_ticket(owner: Optional[str], title: str, root_id: str, depth: 
             id=cid, owner=owner, title=title[:200] or "Follow-up",
             description=desc,
             status="New", position=position, source="agent", pipeline_state=state,
+            parent_id=parent_id,
         )
         db.add(t)
         _log_event(db, cid, "created", "Reviewer", to_value="New")
+        if parent_id:
+            _log_event(db, cid, "linked", "Reviewer", field="parent", to_value=parent_id)
+            _log_event(db, parent_id, "linked", "Reviewer", field="child", to_value=cid)
         db.commit()
         return cid, enroll
     finally:
@@ -715,7 +722,8 @@ async def _drive(ticket_id: str, owner: Optional[str]) -> None:
             # Spawn child tickets for extra ideas.
             parent_title = (_ticket_snapshot(ticket_id, owner) or {}).get("title", "") if extras else ""
             for extra in extras:
-                cid, enrolled = _create_child_ticket(owner, extra, root_id, depth + 1, parent_title=parent_title)
+                cid, enrolled = _create_child_ticket(owner, extra, root_id, depth + 1,
+                                                     parent_title=parent_title, parent_id=ticket_id)
                 if enrolled:
                     _post_comment(ticket_id, name, f"➕ Extra idea → new ticket in New (runs automatically): {extra}")
                     _spawn(_run_pipeline(cid, owner))
@@ -767,8 +775,20 @@ async def _run_pipeline(ticket_id: str, owner: Optional[str]) -> None:
             logger.info("ticket_pipeline: %s already in flight, skipping duplicate", ticket_id[:8])
             return
         _active.add(ticket_id)
+        task = asyncio.current_task()
+        if task is not None:
+            _pipeline_tasks[ticket_id] = task
     try:
+        # stop() may have raced the spawn (requested before this task ever ran) —
+        # honour it instead of resurrecting a pipeline the user just stopped.
+        if _get_state(ticket_id, owner).get("status") == "stopped":
+            return
         await _drive(ticket_id, owner)
+    except asyncio.CancelledError:
+        # Deliberate stop via stop() — record it and end the task cleanly.
+        logger.info("ticket_pipeline: %s stopped by user", ticket_id[:8])
+        _post_comment(ticket_id, "System", "⏹️ AI pipeline stopped by user.")
+        _update_state(ticket_id, owner, status="stopped", stage=None, feedback=None)
     except Exception as e:
         logger.exception("ticket_pipeline: unhandled error for %s", ticket_id)
         _post_comment(ticket_id, "System", f"⚠️ Pipeline error: {str(e)[:200]} — paused.")
@@ -776,6 +796,7 @@ async def _run_pipeline(ticket_id: str, owner: Optional[str]) -> None:
     finally:
         async with _active_lock:
             _active.discard(ticket_id)
+            _pipeline_tasks.pop(ticket_id, None)
 
 
 # ── Public API ───────────────────────────────────────────────────────────────
@@ -801,6 +822,27 @@ def missing_config() -> List[str]:
         elif stage == "coder" and not _coder_workspace():
             missing.append(f"{name} (Workspace)")
     return missing
+
+
+async def stop(ticket_id: str, owner: Optional[str]) -> bool:
+    """Stop the AI pipeline for a ticket. Returns True if anything was stopped.
+
+    Cancels the in-flight asyncio task (the CancelledError handler in
+    _run_pipeline records the stop). If no task is in flight but the persisted
+    state still says queued/running (e.g. stale after a restart), just mark the
+    state stopped so the ticket unlocks for re-assignment.
+    """
+    async with _active_lock:
+        task = _pipeline_tasks.get(ticket_id)
+    if task is not None and not task.done():
+        task.cancel()
+        return True
+    state = _get_state(ticket_id, owner)
+    if state.get("status") in ("queued", "running"):
+        _update_state(ticket_id, owner, status="stopped", stage=None, feedback=None)
+        _post_comment(ticket_id, "System", "⏹️ AI pipeline stopped.")
+        return True
+    return False
 
 
 async def enroll_and_start(ticket_id: str, owner: Optional[str], depth: int = 0) -> bool:
