@@ -3,7 +3,7 @@ import inspect
 import json
 from typing import Dict, Any
 
-from src.constants import MAX_OUTPUT_CHARS
+from src.constants import WEB_MAX_OUTPUT_CHARS
 
 class WebSearchTool:
     async def execute(self, content: str, ctx: dict) -> dict:
@@ -72,7 +72,7 @@ class WebSearchTool:
                 "elapsed_s": 30,
                 "tail": "Search completed; preparing sources.",
             })
-        output = text[:MAX_OUTPUT_CHARS] if len(text) > MAX_OUTPUT_CHARS else text
+        output = text[:WEB_MAX_OUTPUT_CHARS] if len(text) > WEB_MAX_OUTPUT_CHARS else text
         if sources:
             output += "\n\n<!-- SOURCES:" + json.dumps(sources) + " -->"
         return {"output": output, "exit_code": 0}
@@ -153,14 +153,14 @@ class WebFetchTool:
                 f"{WEB_FETCH_HARD_MAX_BYTES:,} bytes.]\n\n"
             )
 
-        # The notice must lead the output so the MAX_OUTPUT_CHARS trim below can
-        # never drop it. The title is untrusted, uncapped page content, so a
+        # The notice must lead the output so the WEB_MAX_OUTPUT_CHARS trim below
+        # can never drop it. The title is untrusted, uncapped page content, so a
         # giant title ahead of the notice could push it out of range; keep the
         # notice first and cap the title as a second guard.
         if len(title) > 300:
             title = title[:300] + "..."
         header = (f"# {title}\n" if title else "") + f"Source: {url}\n\n"
         output = size_note + header + text
-        if len(output) > MAX_OUTPUT_CHARS:
-            output = output[:MAX_OUTPUT_CHARS] + "\n\n[...truncated]"
+        if len(output) > WEB_MAX_OUTPUT_CHARS:
+            output = output[:WEB_MAX_OUTPUT_CHARS] + "\n\n[...truncated]"
         return {"output": output, "exit_code": 0}

@@ -502,3 +502,25 @@ async def do_manage_tickets(content: str, owner: Optional[str] = None) -> Dict:
         return {"error": str(e), "exit_code": 1}
     finally:
         db.close()
+
+
+async def do_ticket_lookup(content: str, owner: Optional[str] = None) -> Dict:
+    """READ-ONLY ticket lookup for the pipeline stage agents.
+
+    Delegates to do_manage_tickets but only ever with action=list or
+    action=view, so a stage agent can read earlier tickets (descriptions,
+    comments, history, linked follow-ups) for context while the pipeline
+    stays harness-authoritative — it physically cannot create, move,
+    comment on, or edit anything (see src/ticket_pipeline.py).
+    """
+    import json as _json
+    try:
+        args = _parse_tool_args(content)
+    except ValueError:
+        return {"error": "Invalid JSON arguments", "exit_code": 1}
+    tid = next((args[k] for k in ("id", "ticket_id", "ticket", "uuid") if args.get(k)), None)
+    safe: Dict = {"action": "view", "id": tid} if tid else {"action": "list"}
+    for k in ("status", "group"):
+        if args.get(k):
+            safe[k] = args[k]
+    return await do_manage_tickets(_json.dumps(safe), owner=owner)

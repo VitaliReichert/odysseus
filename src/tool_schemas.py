@@ -649,6 +649,23 @@ FUNCTION_TOOL_SCHEMAS = [
     {
         "type": "function",
         "function": {
+            "name": "ticket_lookup",
+            "description": "READ-ONLY lookup of Kanban board tickets, for context. Without arguments it lists the whole board grouped by column (short ids + titles); with an id it returns one ticket in full detail — description, all comments, complete history, and linked origin/follow-up tickets. Use it when the ticket you are working on references earlier work you cannot see (e.g. 'the wrong package from the last ticket'). It can never create, move, comment on, or edit anything — for that use manage_tickets (if available).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string", "description": "Ticket id or any unique prefix (the 8-char form shown by the list is fine). Omit to list the whole board."},
+                    "status": {"type": "string", "enum": ["New", "Ready", "Working", "Reviewable", "Done"],
+                               "description": "For the list: only tickets in this column."},
+                    "group": {"type": "string", "description": "For the list: only tickets of this group/project."}
+                },
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "api_call",
             "description": "Call a registered API integration (RSS reader, git forge, bookmark manager, smart home, etc.). Check the system context for available integrations and their endpoints.",
             "parameters": {

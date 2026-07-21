@@ -641,33 +641,56 @@ def fetch_webpage_content(url: str, timeout: int = 5, retry_attempt: int = 0,
     js_rendered = _detect_js_frameworks(soup)
     js_message = "Page appears to be rendered by a JavaScript framework; content may be incomplete." if js_rendered else ""
 
-    # Main textual content (heuristic): prefer semantic / "content"-classed
-    # containers to skip nav/footer/boilerplate; tuned for article pages.
-    main_content = ""
-    content_areas = soup.find_all(
-        ["main", "article", "section", "div"],
-        class_=re.compile("content|main|body|article|post|entry|text", re.I),
-    )
-    if content_areas:
-        for area in content_areas[:3]:
-            main_content += area.get_text(separator=" ", strip=True) + " "
-    main_content = re.sub(r"\s+", " ", main_content).strip()
+    # Main textual content (heuristic). The page furniture (nav/header/footer/
+    # aside) is stripped BEFORE any extraction pass: on news sites the menu
+    # wrappers carry "content"-ish class names too and sit before the article
+    # in document order, so without this the class heuristic returns the
+    # navigation and the tool-output cap then eats the actual article (CNBC
+    # pages came back as nothing but their mega-menu).
+    body = soup.find("body") or soup
+    body_copy = copy.copy(body)
+    for noise in body_copy.find_all(
+        ["script", "style", "noscript", "template", "nav", "header", "footer", "aside"]
+    ):
+        noise.extract()
 
-    # If the heuristic finds only a tiny wrapper, fall back to body text with
-    # obvious boilerplate stripped so UI/deep-research search results do not
-    # look empty for app/landing pages.
+    def _joined_text(elements, cap: int = 3) -> str:
+        """Concatenate up to ``cap`` elements, skipping any element nested
+        inside one already taken — nested matches would duplicate its text."""
+        taken_ids: set = set()
+        parts = []
+        for el in elements:
+            if any(id(p) in taken_ids for p in el.parents):
+                continue
+            taken_ids.add(id(el))
+            parts.append(el.get_text(separator=" ", strip=True))
+            if len(parts) >= cap:
+                break
+        return re.sub(r"\s+", " ", " ".join(parts)).strip()
+
     THIN_CONTENT_CHARS = 600
+    # Semantic containers first — article pages mark the real body with
+    # <article> (or <main>) and nothing else qualifies.
+    main_content = _joined_text(body_copy.find_all("article"))
     if len(main_content) < THIN_CONTENT_CHARS:
-        body = soup.find("body")
-        if body:
-            body_copy = copy.copy(body)
-            for noise in body_copy.find_all(
-                ["script", "style", "noscript", "template", "nav", "header", "footer", "aside"]
-            ):
-                noise.extract()
-            body_text = re.sub(r"\s+", " ", body_copy.get_text(separator=" ", strip=True)).strip()
-            if len(body_text) > len(main_content):
-                main_content = body_text
+        candidate = _joined_text(body_copy.find_all("main"))
+        if len(candidate) > len(main_content):
+            main_content = candidate
+    # Then the "content"-classed container heuristic, on the stripped tree.
+    if len(main_content) < THIN_CONTENT_CHARS:
+        candidate = _joined_text(body_copy.find_all(
+            ["main", "article", "section", "div"],
+            class_=re.compile("content|main|body|article|post|entry|text", re.I),
+        ))
+        if len(candidate) > len(main_content):
+            main_content = candidate
+    # If everything finds only a tiny wrapper, fall back to the whole
+    # noise-stripped body so UI/deep-research search results do not look
+    # empty for app/landing pages.
+    if len(main_content) < THIN_CONTENT_CHARS:
+        candidate = re.sub(r"\s+", " ", body_copy.get_text(separator=" ", strip=True)).strip()
+        if len(candidate) > len(main_content):
+            main_content = candidate
 
     result = {
         "url": url,

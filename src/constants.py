@@ -65,8 +65,14 @@ MAIL_ATTACHMENTS_DIR = os.getenv("ODYSSEUS_MAIL_ATTACHMENTS_DIR", os.path.join(D
 FASTEMBED_CACHE_DIR = os.getenv("FASTEMBED_CACHE_PATH") or os.path.join(DATA_DIR, "fastembed_cache")
 
 # Agent tool output limits (single source of truth — imported by tool_execution.py,
-# tool_implementations.py, agent_tools.py, and any other module that needs them)
-MAX_OUTPUT_CHARS = 10_000       # cap for bash/python/web_search/web_fetch output
+# tool_implementations.py, agent_tools.py, and any other module that needs them).
+# Both are env-tunable; the `or` pattern (not the getenv default) keeps a
+# compose-injected empty string from winning — see FASTEMBED_CACHE_DIR above.
+MAX_OUTPUT_CHARS = int(os.getenv("ODYSSEUS_MAX_TOOL_OUTPUT_CHARS") or 10_000)   # cap for bash/python output
+# Web pages get their own, larger budget: a news article or docs page easily
+# exceeds 10k chars once boilerplate is stripped, while shell output past 10k
+# is usually noise. ~40k chars ≈ ~10k tokens per fetch.
+WEB_MAX_OUTPUT_CHARS = int(os.getenv("ODYSSEUS_WEB_MAX_OUTPUT_CHARS") or 40_000)  # cap for web_search/web_fetch output
 MAX_READ_CHARS = 20_000         # cap for read_file / document preview
 MAX_DIFF_LINES = 400            # cap for edit_file unified-diff display
 

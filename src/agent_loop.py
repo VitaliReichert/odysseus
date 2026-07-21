@@ -430,6 +430,12 @@ Edit an EXISTING file by exact string replacement. PREFER this over bash (sed/ec
 ```
 Return the absolute path of the active workspace folder. File tools are CONFINED to it (paths can be RELATIVE to it); the shell starts there (cwd) but is NOT sandboxed. Call this first when the user says "the project"/"the code"/"this folder" without a path, instead of asking them. No arguments.""",
 
+    "ticket_lookup": """\
+```ticket_lookup
+{"id": "<ticket id or unique prefix — omit to list the whole board>"}
+```
+READ-ONLY Kanban ticket lookup. With no arguments (or {}): every ticket on the board, grouped by column, with short ids. With "id": one ticket in full — description, comments, history, linked origin/follow-up tickets. Optional list filters: "status" (column name), "group" (project). Use it when the ticket you are working on references earlier work you cannot see ("like before", "the package from the last ticket"). It cannot create, move, comment on or edit tickets — the pipeline harness does that.""",
+
     "create_document": """\
 ```create_document
 <title>

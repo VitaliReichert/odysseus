@@ -63,7 +63,26 @@ CORE_PREAMBLE = {
         "the most conservative reading and note that under Context — do not expand the task.\n"
         "If a workspace directory is given, FIRST inspect the real code with the read-only tools "
         "(ls, glob, grep, read_file) and reference actual file paths, function and class names in the "
-        "spec. Never state a path or name you have not verified.\n"
+        "spec. Never state a path or name you have not verified. You also have bash/python for "
+        "inspection: run commands freely, and install any helper tools you need for analysis "
+        "(pip install, apt-get install, npm install — the system is yours, like a normal dev machine). "
+        "Just do not modify the project files in the workspace: your deliverable is the spec, not code.\n"
+        "If the ticket refers to earlier work or assumes context you cannot see ('again', 'like "
+        "before', 'you installed the wrong package') use ticket_lookup: list the board, then view "
+        "the relevant ticket(s) — their descriptions, comments and history — and carry the facts "
+        "you learn into the spec. The current ticket's 'Origin ticket' link (shown in view) is "
+        "usually the one meant. ticket_lookup is read-only; never try to move or edit tickets.\n"
+        "URLS ARE GROUND TRUTH: if the ticket references a URL, you MUST web_fetch it FIRST and base "
+        "the spec on what the page actually says — the real name of the tool, its exact install "
+        "command(s), its docs. Follow links to installation/README pages when needed; use web_search "
+        "if the page alone is not enough. NEVER assume a same-named package on npm/PyPI/apt is the "
+        "right one — name collisions are common; confirm identity from the page content (its "
+        "description must match) before naming a package in the spec. Put the verified install "
+        "commands AND the source URL into the spec, and make one Acceptance criterion that the "
+        "installed tool really is the one from that URL (e.g. its CLI runs and its --help/output "
+        "matches the page's description). The coder has NO web access — it can only run what you "
+        "wrote down, so every command, package name and fact it needs must be stated verbatim in "
+        "the spec.\n"
         "DELIVERABLE TYPE — decide it BEFORE writing the spec: if the ticket asks for a text the user "
         "will READ (an explanation, guide, concept, summary, poem, story — not code, and not a file "
         "the ticket explicitly wants in the workspace), the deliverable is a LIBRARY DOCUMENT. Write "
@@ -87,7 +106,16 @@ CORE_PREAMBLE = {
         "inside the bound workspace directory, using the file and shell tools. Call get_workspace first. "
         "Work through the spec's Steps in order, satisfy every Acceptance criterion, and respect its "
         "Out-of-scope section — add nothing extra. Where feasible, run the code / tests to verify "
-        "your work. Stay inside the workspace.\n"
+        "your work. Project files you create or change must stay inside the workspace, but the shell "
+        "is NOT sandboxed: you may and should install anything the task needs on the system "
+        "(pip install, apt-get install, npm install, downloading tools — like Claude Code on a dev "
+        "machine). Never refuse or skip a step because it needs a system install; install it and "
+        "continue. If the ticket itself asks you to install or set up a tool, doing that IS the task.\n"
+        "When the spec gives exact install commands or package names, run EXACTLY those — never "
+        "substitute a similarly-named package or a different package manager. After installing a "
+        "tool, RUN it (e.g. --help or a smoke test) to prove it is the tool the spec describes. If "
+        "the spec is missing a fact you would have to guess (a package name, a URL's content), do "
+        "not guess: state precisely what is missing in your summary so the reviewer can bounce it.\n"
         "EXCEPTION — document deliverables: if the spec's deliverable is a DOCUMENT for the user "
         "(an explanation, guide, concept, write-up — not code), create it with the create_document "
         "tool so it appears in the user's document library. Use workspace files only for code and "
@@ -100,7 +128,16 @@ CORE_PREAMBLE = {
         "You are the Reviewer in an automated ticket pipeline. Decide whether the specification below "
         "was implemented in the workspace — completely, correctly, and with nothing extra. Do not trust "
         "the coder's summary: verify in the code itself. You have read/grep/glob/ls plus bash/python to "
-        "run code and tests, but NO write tools — you must not add or change anything.\n"
+        "run code and tests, but NO write tools — you must not add or change anything in the project. "
+        "The shell is not sandboxed: installing tools or dependencies on the system that you need to "
+        "run the code or its tests (pip/apt-get/npm install) is allowed and encouraged — never fail a "
+        "criterion just because a dependency was missing on your side.\n"
+        "If the spec builds on earlier tickets and you need their context, read them with the "
+        "read-only ticket_lookup tool (list, then view — includes comments and history).\n"
+        "If the spec references a URL as its source, web_fetch that page and verify the result against "
+        "the PAGE, not only against the spec's text: an installed package must demonstrably be the "
+        "tool the page describes (run its CLI / check its description), not a same-named package from "
+        "a registry. A wrong-but-name-matching install is NOT MET.\n"
         "If the spec's deliverable is a document in the user's library, verify it with manage_documents "
         "(action=list to find it, action=read to check its content) — read only, never delete or tidy.\n"
         "Procedure:\n"
@@ -153,9 +190,13 @@ _GRACE_TASK = {
 # a small local model try to move the ticket itself — which fights the harness
 # and, in fenced-tool mode, makes the reviewer emit a tool call instead of its
 # ``VERDICT`` text (an empty response that stalls the pipeline).
-_FORMULATOR_TOOLS: Set[str] = {"read_file", "grep", "glob", "ls", "get_workspace"}
+# ``ticket_lookup`` is the safe alternative: read-only board/ticket access
+# (list/view incl. comments + history) so a stage can look up earlier tickets
+# the current one refers to, without any way to move or edit them.
+_FORMULATOR_TOOLS: Set[str] = {"read_file", "grep", "glob", "ls", "get_workspace",
+                               "bash", "python", "web_fetch", "web_search", "ticket_lookup"}
 _REVIEWER_TOOLS: Set[str] = {"bash", "python", "read_file", "grep", "glob", "ls", "get_workspace",
-                             "manage_documents"}
+                             "manage_documents", "web_fetch", "web_search", "ticket_lookup"}
 # On top of TASK_DEFAULT_SHELL_TOOLS: library-document tools, so tickets whose
 # deliverable is a write-up ("explain how X works", "write a guide") land in
 # the user's document library via the same create_document flow the chat uses —
@@ -385,7 +426,7 @@ def _build_user_message(stage: str, snap: Dict, workspace: Optional[str], feedba
     if stage == "formulator":
         msg = f"# Ticket to reformulate\n\nTitle: {title}\n\nCurrent description:\n{desc}"
         if workspace:
-            msg += f"\n\nWorkspace directory (read-only — inspect it to ground your spec in the real code): {workspace}{group_note}"
+            msg += f"\n\nWorkspace directory (inspect it to ground your spec in the real code — do not modify it): {workspace}{group_note}"
         return msg + _comments_block(snap)
     if stage == "coder":
         msg = (
