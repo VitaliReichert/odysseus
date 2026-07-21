@@ -314,6 +314,13 @@ function _injectStyles() {
   .board-md-edit:hover { opacity: 1; }
   .board-comment-del { margin-left: auto; cursor: pointer; opacity: 0.4; background: none; border: none; color: var(--fg); font-size: 13px; }
   .board-comment-del:hover { opacity: 1; color: var(--red); }
+  /* Long agent comments start collapsed; "Show more" reveals the full text. */
+  .board-comment-body.collapsible.collapsed { max-height: 220px; overflow: hidden; position: relative; }
+  .board-comment-body.collapsible.collapsed::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 44px;
+                    background: linear-gradient(transparent, var(--panel)); pointer-events: none; }
+  .board-comment-toggle { margin-top: 4px; font-family: inherit; font-size: 11px; background: none; border: none; padding: 0;
+                    color: var(--accent, #8b5cf6); cursor: pointer; opacity: 0.85; }
+  .board-comment-toggle:hover { opacity: 1; text-decoration: underline; }
   .board-links { display: flex; flex-direction: column; gap: 6px; }
   .board-link-row { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 8px;
                     background: color-mix(in srgb, var(--fg) 2%, transparent); cursor: pointer; transition: border-color .12s; }
@@ -1320,6 +1327,24 @@ function _bindDetailEvents(modal, data) {
         _reloadDetail(id);
       } catch (_) { _toast('Failed to delete comment'); }
     });
+  });
+
+  // The pipeline stores the agents' FULL output as comments now (no more
+  // 6-line snippets), so long comments render collapsed with a toggle.
+  // Wired on every (re-)render; scrollHeight is measurable because the modal
+  // is already in the DOM when _bindDetailEvents runs.
+  modal.querySelectorAll('.board-comment-body').forEach((body) => {
+    if (body.scrollHeight <= 300) return;
+    body.classList.add('collapsible', 'collapsed');
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'board-comment-toggle';
+    btn.textContent = 'Show more ▾';
+    btn.addEventListener('click', () => {
+      const collapsed = body.classList.toggle('collapsed');
+      btn.textContent = collapsed ? 'Show more ▾' : 'Show less ▴';
+    });
+    body.after(btn);
   });
 
   const assignBtn = modal.querySelector('#bd-assign-ai');

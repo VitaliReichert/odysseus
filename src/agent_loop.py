@@ -394,6 +394,24 @@ Fetch and read the text content of a SPECIFIC URL the user names (e.g. "check ex
 ```
 Read a file and return its contents.""",
 
+    "grep": """\
+```grep
+{"pattern": "<regex>", "path": "<dir, optional>", "glob": "*.py", "ignore_case": false}
+```
+Search file CONTENTS for a regex across a directory tree (ripgrep-backed, honours .gitignore). Returns file:line:match. A bare pattern on a single line works too. PREFER this over bash grep/rg — it is confined to the allowed roots and returns structured output.""",
+
+    "glob": """\
+```glob
+{"pattern": "**/*.py", "path": "<dir, optional>"}
+```
+Find FILES by glob pattern (recursive, newest first). A bare pattern on a single line works too. PREFER this over bash find/ls for locating files by name or extension.""",
+
+    "ls": """\
+```ls
+<directory path — optional, defaults to the workspace root>
+```
+List a directory's entries (folders first, then files with sizes). Also accepts {"path": "<dir>"}. PREFER this over bash ls.""",
+
     "write_file": """\
 ```write_file
 <file path>

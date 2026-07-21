@@ -45,6 +45,8 @@ STAGES = ("formulator", "coder", "reviewer")
 # Guards
 MAX_DEPTH = 2               # reviewer-spawned child depth cap (grandchildren aren't auto-enrolled)
 MAX_CODER_RETRIES = 2       # reviewer FAIL/CHANGES bounces to the coder at most this many times
+CODER_EMPTY_RETRIES = 2     # extra coder attempts after an empty model response
+CODER_EMPTY_BACKOFF_S = 20.0  # wait before each empty-response retry (rides out rate-limit bursts)
 MAX_ACTIVE_PIPELINES = 3    # soft cap on concurrent pipelines (Semaphore(1) still serialises model work)
 _STAGE_MAX_ROUNDS = {"formulator": 20, "coder": 40, "reviewer": 25}
 
@@ -62,6 +64,14 @@ CORE_PREAMBLE = {
         "If a workspace directory is given, FIRST inspect the real code with the read-only tools "
         "(ls, glob, grep, read_file) and reference actual file paths, function and class names in the "
         "spec. Never state a path or name you have not verified.\n"
+        "DELIVERABLE TYPE — decide it BEFORE writing the spec: if the ticket asks for a text the user "
+        "will READ (an explanation, guide, concept, summary, poem, story — not code, and not a file "
+        "the ticket explicitly wants in the workspace), the deliverable is a LIBRARY DOCUMENT. Write "
+        "the Steps so the coder creates exactly ONE document with the create_document tool (state its "
+        "exact title in the spec) and the Acceptance criteria so the reviewer checks that document "
+        "via manage_documents. Do NOT invent a workspace file path (like notes.txt or gedicht.txt) "
+        "for such content. Workspace files are only for code and for files the ticket explicitly "
+        "places in the workspace.\n"
         "Write the specification in exactly this markdown structure:\n"
         "## Goal\nOne or two sentences: what must work when the ticket is done.\n"
         "## Context\nFacts the coder needs: current behaviour, involved files (paths), constraints.\n"
@@ -77,15 +87,22 @@ CORE_PREAMBLE = {
         "inside the bound workspace directory, using the file and shell tools. Call get_workspace first. "
         "Work through the spec's Steps in order, satisfy every Acceptance criterion, and respect its "
         "Out-of-scope section — add nothing extra. Where feasible, run the code / tests to verify "
-        "your work. Stay inside the workspace. Do NOT move the ticket or change its status — the system "
+        "your work. Stay inside the workspace.\n"
+        "EXCEPTION — document deliverables: if the spec's deliverable is a DOCUMENT for the user "
+        "(an explanation, guide, concept, write-up — not code), create it with the create_document "
+        "tool so it appears in the user's document library. Use workspace files only for code and "
+        "for files the spec explicitly places in the workspace.\n"
+        "Do NOT move the ticket or change its status — the system "
         "handles column transitions. When finished, end your reply with a SHORT bullet-point summary "
-        "(what you changed, what you verified)."
+        "(what you changed, what you verified — for a created document, include its exact title)."
     ),
     "reviewer": (
         "You are the Reviewer in an automated ticket pipeline. Decide whether the specification below "
         "was implemented in the workspace — completely, correctly, and with nothing extra. Do not trust "
         "the coder's summary: verify in the code itself. You have read/grep/glob/ls plus bash/python to "
         "run code and tests, but NO write tools — you must not add or change anything.\n"
+        "If the spec's deliverable is a document in the user's library, verify it with manage_documents "
+        "(action=list to find it, action=read to check its content) — read only, never delete or tidy.\n"
         "Procedure:\n"
         "1. Read the specification, especially its Acceptance criteria.\n"
         "2. Inspect the workspace and read every file the spec touches.\n"
@@ -137,7 +154,14 @@ _GRACE_TASK = {
 # and, in fenced-tool mode, makes the reviewer emit a tool call instead of its
 # ``VERDICT`` text (an empty response that stalls the pipeline).
 _FORMULATOR_TOOLS: Set[str] = {"read_file", "grep", "glob", "ls", "get_workspace"}
-_REVIEWER_TOOLS: Set[str] = {"bash", "python", "read_file", "grep", "glob", "ls", "get_workspace"}
+_REVIEWER_TOOLS: Set[str] = {"bash", "python", "read_file", "grep", "glob", "ls", "get_workspace",
+                             "manage_documents"}
+# On top of TASK_DEFAULT_SHELL_TOOLS: library-document tools, so tickets whose
+# deliverable is a write-up ("explain how X works", "write a guide") land in
+# the user's document library via the same create_document flow the chat uses —
+# not as loose files in the workspace. The reviewer gets manage_documents
+# (list/read) so it can verify such tickets.
+_CODER_EXTRA_TOOLS: Set[str] = {"create_document", "manage_documents"}
 
 
 # ── Concurrency / idempotency (mirror TaskScheduler) ────────────────────────
@@ -387,7 +411,7 @@ def _compute_tools(stage: str) -> Tuple[Set[str], Set[str]]:
     from src.task_scheduler import TASK_DEFAULT_SHELL_TOOLS
 
     if stage == "coder":
-        allow = set(TASK_DEFAULT_SHELL_TOOLS)
+        allow = set(TASK_DEFAULT_SHELL_TOOLS) | _CODER_EXTRA_TOOLS
     elif stage == "reviewer":
         allow = set(_REVIEWER_TOOLS)
     else:
@@ -492,6 +516,23 @@ def _short(text: str, max_lines: int = 6, max_chars: int = 600) -> str:
     if len(snippet) > max_chars:
         snippet = snippet[:max_chars].rstrip() + "…"
     return snippet
+
+
+_COMMENT_MAX_CHARS = 15000   # runaway guard only — not a display trim
+
+
+def _full(text: str) -> str:
+    """Full agent output for a ticket comment, capped only against runaways.
+
+    Stage comments used to go through _short(), which cut the agent's
+    reasoning mid-sentence after 6 lines. The comment is the ONLY place this
+    output exists, so store it whole; the board UI collapses long comments
+    behind a "Show more" toggle instead.
+    """
+    text = (text or "").strip()
+    if len(text) > _COMMENT_MAX_CHARS:
+        text = text[:_COMMENT_MAX_CHARS].rstrip() + "\n… [truncated]"
+    return text
 
 
 # Line-anchored so a stray "…change verdict: pass once fixed" in prose can't flip
@@ -693,6 +734,7 @@ async def _drive(ticket_id: str, owner: Optional[str]) -> None:
     state = _get_state(ticket_id, owner)
     stage = state.get("stage") or "formulator"
     feedback = state.get("feedback")
+    coder_empty_runs = 0
 
     while stage:
         _update_state(ticket_id, owner, status="running", stage=stage)
@@ -728,7 +770,7 @@ async def _drive(ticket_id: str, owner: Optional[str]) -> None:
             # original ticket text (it is the coder's ONLY task source).
             if not _looks_empty(spec) and len(spec) >= 40:
                 _set_description(ticket_id, owner, spec, name)
-                _post_comment(ticket_id, name, "✎ Ticket reformulated (core task unchanged). → Ready\n" + _short(spec, max_lines=4))
+                _post_comment(ticket_id, name, "✎ Ticket reformulated (core task unchanged). → Ready\n" + _full(spec))
             else:
                 _post_comment(ticket_id, name, "⚠️ The Formulator returned no usable spec — keeping the original description. → Ready")
             _move(ticket_id, owner, "Ready", name)
@@ -737,7 +779,29 @@ async def _drive(ticket_id: str, owner: Optional[str]) -> None:
             stage = "coder"
 
         elif stage == "coder":
-            _post_comment(ticket_id, name, "🛠️ Implementation in the workspace complete. → Reviewable\n" + _short(text))
+            # An empty response (blank or the LLM core's canned "empty
+            # response" string) means NOTHING was implemented — the run died
+            # instantly (endpoint hiccup / rate-limit burst right after the
+            # previous stage). Advancing anyway sent the reviewer chasing an
+            # empty git diff and burned the review budget on no-ops. Retry
+            # with a backoff instead; if it stays empty, park the ticket.
+            if _looks_empty(text):
+                coder_empty_runs += 1
+                if coder_empty_runs <= CODER_EMPTY_RETRIES:
+                    _post_comment(ticket_id, name,
+                                  f"⚠️ The Coder model returned no output — retrying in "
+                                  f"{CODER_EMPTY_BACKOFF_S:.0f}s (attempt {coder_empty_runs}/{CODER_EMPTY_RETRIES}).")
+                    await asyncio.sleep(CODER_EMPTY_BACKOFF_S)
+                    continue  # stage stays "coder"; reviewer feedback is preserved
+                _post_comment(ticket_id, name,
+                              f"⚠️ The Coder model returned no output after {CODER_EMPTY_RETRIES + 1} attempts — "
+                              "nothing was implemented. Pipeline paused; ticket moved back to Ready. "
+                              "Check the Coder model/endpoint (Settings → Ticket AI Agents), then re-assign to AI.")
+                _move(ticket_id, owner, "Ready", name)
+                _update_state(ticket_id, owner, status="error", stage=None)
+                return
+            coder_empty_runs = 0
+            _post_comment(ticket_id, name, "🛠️ Implementation in the workspace complete. → Reviewable\n" + _full(text))
             _move(ticket_id, owner, "Reviewable", name)
             feedback = None
             _update_state(ticket_id, owner, feedback=None)
@@ -780,19 +844,19 @@ async def _drive(ticket_id: str, owner: Optional[str]) -> None:
                     _post_comment(ticket_id, name, f"➕ Extra idea → new ticket in New (max depth reached, assign manually): {extra}")
 
             if verdict == "PASS":
-                _post_comment(ticket_id, name, "✅ Review passed – specification met. → Done\n" + _short(text, max_lines=4))
+                _post_comment(ticket_id, name, "✅ Review passed – specification met. → Done\n" + _full(text))
                 _move(ticket_id, owner, "Done", name)
                 _update_state(ticket_id, owner, status="done", stage=None)
                 stage = None
             else:
                 retries = int(state.get("coder_retries") or 0)
                 if retries >= MAX_CODER_RETRIES:
-                    _post_comment(ticket_id, name, f"🚧 Review '{verdict}' after {retries} revisions – please check manually. (stays in Reviewable)\n" + _short(text, max_lines=4))
+                    _post_comment(ticket_id, name, f"🚧 Review '{verdict}' after {retries} revisions – please check manually. (stays in Reviewable)\n" + _full(text))
                     _update_state(ticket_id, owner, status="error")
                     stage = None
                 else:
                     feedback = _review_feedback(text) or _short(text, max_lines=8, max_chars=1000)
-                    _post_comment(ticket_id, name, f"🔁 Review '{verdict}' – back to the Coder (attempt {retries + 1}/{MAX_CODER_RETRIES}). → Ready\n" + _short(feedback, max_lines=10, max_chars=1000))
+                    _post_comment(ticket_id, name, f"🔁 Review '{verdict}' – back to the Coder (attempt {retries + 1}/{MAX_CODER_RETRIES}). → Ready\n" + _full(feedback))
                     _move(ticket_id, owner, "Ready", name)
                     state = _update_state(ticket_id, owner, coder_retries=retries + 1, feedback=feedback)
                     stage = "coder"

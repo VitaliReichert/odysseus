@@ -375,20 +375,24 @@ class CreateDocumentTool:
         if not title:
             title = "Untitled"
 
-        if not session_id:
-            return {"error": "No session context for document creation"}
-
         db = SessionLocal()
         try:
             doc_id = str(uuid.uuid4())
             ver_id = str(uuid.uuid4())
 
-            # Inherit ownership from the chat session so the doc survives that
-            # session later being deleted (session_id → NULL).
-            _sess = db.query(DbSession).filter(DbSession.id == session_id).first()
-            if owner is not None and (not _sess or _sess.owner != owner):
-                return {"error": "Cannot create document in another user's session"}
-            _owner = _sess.owner if _sess else None
+            if session_id:
+                # Inherit ownership from the chat session so the doc survives that
+                # session later being deleted (session_id → NULL).
+                _sess = db.query(DbSession).filter(DbSession.id == session_id).first()
+                if owner is not None and (not _sess or _sess.owner != owner):
+                    return {"error": "Cannot create document in another user's session"}
+                _owner = _sess.owner if _sess else None
+            else:
+                # Session-less caller (ticket pipeline / background agents):
+                # create the document unlinked (session_id NULL — the same shape
+                # as a doc whose chat session was later deleted), owned by the
+                # ctx owner so it appears in that user's document library.
+                _owner = owner
 
             missing_id = _missing_document_upload(_owner, content)
             if missing_id:
@@ -419,7 +423,11 @@ class CreateDocumentTool:
             db.add(ver)
             db.commit()
 
-            set_active_document(doc_id)
+            # Only a chat-session creation may repoint the (process-global)
+            # active-document pointer — a background pipeline run must not
+            # hijack the editor context of whatever the user is doing.
+            if session_id:
+                set_active_document(doc_id)
             try:
                 from src.event_bus import fire_event
                 fire_event("document_created", _owner)
