@@ -178,7 +178,7 @@ async def do_manage_tickets(content: str, owner: Optional[str] = None) -> Dict:
         if missing:
             return {"error": "Not all AI agents are configured (Settings → Ticket AI Agents): " + ", ".join(missing),
                     "exit_code": 1}
-        if not await enroll_and_start(t.id, owner, depth=0):
+        if not await enroll_and_start(t.id, owner):
             return {"error": "Too many active AI pipelines. Please wait a moment and try again.", "exit_code": 1}
         return {
             "response": (f"Ticket \"{t.title}\" handed to the AI pipeline (Formulator → Coder → Reviewer). "

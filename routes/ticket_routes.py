@@ -254,11 +254,19 @@ def _ticket_to_dict(t: Ticket, comment_count: Optional[int] = None) -> Dict[str,
 
 
 def _comment_to_dict(c: TicketComment) -> Dict[str, Any]:
+    meta = None
+    raw_meta = getattr(c, "meta", None)
+    if raw_meta:
+        try:
+            meta = json.loads(raw_meta)
+        except (json.JSONDecodeError, TypeError):
+            meta = None
     return {
         "id": c.id,
         "ticket_id": c.ticket_id,
         "author": c.author,
         "body": c.body,
+        "meta": meta,
         "created_at": c.created_at.isoformat() + "Z" if c.created_at else None,
     }
 
@@ -696,7 +704,7 @@ def setup_ticket_routes(task_scheduler=None, upload_handler=None):
         if missing:
             raise HTTPException(400, "Not all AI agents are configured (Settings → Ticket AI Agents): "
                                      + ", ".join(missing))
-        ok = await enroll_and_start(ticket_id, user, depth=0)
+        ok = await enroll_and_start(ticket_id, user)
         if not ok:
             return JSONResponse(
                 {"ok": False, "error": "Too many active AI pipelines. Please wait a moment and try again."},

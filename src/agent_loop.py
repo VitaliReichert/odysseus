@@ -22,7 +22,7 @@ from src.llm_core import (
 )
 from src.model_context import estimate_tokens
 from src.settings import get_setting
-from src.prompt_security import untrusted_context_message
+from src.prompt_security import untrusted_context_message, GUARD_CLOSE
 from src.tool_security import blocked_tools_for_owner, plan_mode_disabled_tools
 from src.tool_policy import GUIDE_ONLY_DIRECTIVE, WEB_TOOL_NAMES, ToolPolicy
 from src.tool_utils import _truncate, get_mcp_manager
@@ -2373,6 +2373,72 @@ def _append_tool_results(
         )
 
 
+# ── Mid-run history compaction ───────────────────────────────────────────────
+# Stub marker appended to trimmed tool outputs (doubles as the idempotency guard).
+_COMPACT_MARKER = "…[older tool output trimmed to save context — run the tool again if you still need it]"
+_COMPACT_KEEP_CHARS = 1_000       # head of a trimmed tool output that survives
+_COMPACT_PROTECT_RECENT = 4       # newest tool-output messages are never trimmed
+
+
+def _history_char_size(messages: List[Dict]) -> int:
+    total = 0
+    for m in messages:
+        c = m.get("content")
+        if isinstance(c, str):
+            total += len(c)
+        elif isinstance(c, list):
+            for blk in c:
+                if isinstance(blk, dict) and isinstance(blk.get("text"), str):
+                    total += len(blk["text"])
+    return total
+
+
+def _compact_stale_tool_results(messages: List[Dict]) -> int:
+    """Trim tool outputs from older rounds once the transcript outgrows its budget.
+
+    The loop keeps the FULL history and re-sends it every round (context
+    trimming happens only once, before round 1) — so a 40k-char web_fetch from
+    round 2 is re-billed on every later round even though the model has long
+    extracted what it needed. When the transcript crosses
+    AGENT_HISTORY_COMPACT_CHARS, cut every tool-output message except the
+    newest _COMPACT_PROTECT_RECENT down to a stub; the model can always re-run
+    a tool if it really needs the full output again.
+
+    Runs as a one-shot sweep (not per-round nibbling) so the prompt-cache
+    prefix is invalidated once per threshold crossing, not continuously.
+    Returns the number of characters removed.
+    """
+    from src.constants import AGENT_HISTORY_COMPACT_CHARS
+    if AGENT_HISTORY_COMPACT_CHARS <= 0:
+        return 0
+    if _history_char_size(messages) <= AGENT_HISTORY_COMPACT_CHARS:
+        return 0
+    tool_idxs = []
+    for i, m in enumerate(messages):
+        if m.get("role") == "tool":
+            tool_idxs.append(i)
+        elif m.get("role") == "user":
+            # Fenced-mode tool results arrive as untrusted-context user
+            # messages; _append_tool_results tags them with this metadata.
+            meta = m.get("metadata") or {}
+            if meta.get("trusted") is False and meta.get("source") == "tool execution results":
+                tool_idxs.append(i)
+    saved = 0
+    for i in tool_idxs[:-_COMPACT_PROTECT_RECENT]:
+        c = messages[i].get("content")
+        if not isinstance(c, str) or len(c) <= _COMPACT_KEEP_CHARS + 400 or _COMPACT_MARKER in c:
+            continue
+        # Fenced-mode outputs live inside an untrusted-data sandbox block —
+        # keep the closing guard so the block still reads as properly closed.
+        tail = "\n" + GUARD_CLOSE if c.rstrip().endswith(GUARD_CLOSE) else ""
+        messages[i] = {**messages[i],
+                       "content": c[:_COMPACT_KEEP_CHARS].rstrip() + "\n" + _COMPACT_MARKER + tail}
+        saved += len(c) - len(messages[i]["content"])
+    if saved:
+        logger.info("[agent] history compaction trimmed %d chars of stale tool output", saved)
+    return saved
+
+
 def _compute_final_metrics(
     messages: List[Dict],
     full_response: str,
@@ -4509,6 +4575,12 @@ async def stream_agent_loop(
         _append_tool_results(messages, round_response, converted_calls,
                              tool_results, tool_result_texts, used_native, round_num,
                              round_reasoning=round_reasoning)
+
+        # Keep the transcript from ballooning: once it crosses the compaction
+        # budget, tool outputs from older rounds are stubbed out. The loop
+        # re-sends the whole history every round, so stale dumps otherwise get
+        # re-billed until the run ends.
+        _compact_stale_tool_results(messages)
 
         # Emit agent_step event
         yield (

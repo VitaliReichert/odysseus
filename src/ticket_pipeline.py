@@ -11,8 +11,9 @@ Three role agents drive a ticket across the fixed columns
   file/shell tools, claiming the ticket into Working, then advancing it to
   Reviewable.
 - **Reviewer** verifies that exactly the spec was implemented (adds nothing),
-  spawns follow-up tickets for good extra ideas, and moves the ticket to Done
-  (PASS) or back to Ready for a bounded coder retry (FAIL/CHANGES).
+  files follow-up tickets for good extra ideas (they wait in New until the
+  user assigns them manually), and moves the ticket to Done (PASS) or back to
+  Ready for a bounded coder retry (FAIL/CHANGES).
 
 Design notes:
 - **Harness-authoritative**: this module owns every column transition and
@@ -43,12 +44,14 @@ logger = logging.getLogger(__name__)
 STAGES = ("formulator", "coder", "reviewer")
 
 # Guards
-MAX_DEPTH = 2               # reviewer-spawned child depth cap (grandchildren aren't auto-enrolled)
 MAX_CODER_RETRIES = 2       # reviewer FAIL/CHANGES bounces to the coder at most this many times
 CODER_EMPTY_RETRIES = 2     # extra coder attempts after an empty model response
 CODER_EMPTY_BACKOFF_S = 20.0  # wait before each empty-response retry (rides out rate-limit bursts)
 MAX_ACTIVE_PIPELINES = 3    # soft cap on concurrent pipelines (Semaphore(1) still serialises model work)
-_STAGE_MAX_ROUNDS = {"formulator": 20, "coder": 40, "reviewer": 25}
+# Default per-stage agent-loop round caps. Deliberately tight: the loop
+# re-sends the whole transcript every round, so the cap is the pipeline's main
+# token lever. Override per stage via settings ticket_agents.<stage>.max_rounds.
+_STAGE_MAX_ROUNDS = {"formulator": 10, "coder": 25, "reviewer": 15}
 
 # Fixed, NON-editable core-task preamble prepended to each stage's editable
 # system prompt. Encodes each role's invariant so the operator's prompt can only
@@ -149,7 +152,8 @@ CORE_PREAMBLE = {
         "5. If anything is NOT MET, add a section 'REQUIRED CHANGES:' listing concrete minimal fixes "
         "(file + what to change) for the coder.\n"
         "You may add one 'EXTRA: <short title> — <one sentence>' line per good OUT-OF-SCOPE idea (each "
-        "becomes a separate ticket). Never put required fixes in EXTRA lines.\n"
+        "becomes a separate ticket the user can approve; extras are never run automatically). "
+        "Never put required fixes in EXTRA lines.\n"
         "Your reply MUST END with a line that is exactly one of these three:\n"
         "VERDICT: PASS\n"
         "VERDICT: FAIL\n"
@@ -320,8 +324,11 @@ def _update_state(ticket_id: str, owner: Optional[str] = None, **updates) -> Dic
         db.close()
 
 
-def _post_comment(ticket_id: str, author: str, body: str) -> None:
-    """Append a ticket comment + history event (deterministic; never trusts the model)."""
+def _post_comment(ticket_id: str, author: str, body: str, meta: Optional[Dict] = None) -> None:
+    """Append a ticket comment + history event (deterministic; never trusts the model).
+
+    ``meta`` is server-written JSON side data (e.g. per-stage token usage) —
+    stored in the comment's meta column, shown as a badge in the board UI."""
     from core.database import SessionLocal, TicketComment
     from routes.ticket_routes import _log_event
     body = (body or "").strip()
@@ -329,13 +336,28 @@ def _post_comment(ticket_id: str, author: str, body: str) -> None:
         return
     db = SessionLocal()
     try:
-        db.add(TicketComment(id=str(uuid.uuid4()), ticket_id=ticket_id, author=author, body=body))
+        db.add(TicketComment(id=str(uuid.uuid4()), ticket_id=ticket_id, author=author, body=body,
+                             meta=json.dumps(meta) if meta else None))
         _log_event(db, ticket_id, "commented", author)
         db.commit()
     except Exception:
         logger.exception("ticket_pipeline: failed to post comment on %s", ticket_id)
     finally:
         db.close()
+
+
+def _add_tokens(ticket_id: str, owner: Optional[str], usage: Optional[Dict]) -> None:
+    """Accumulate a stage run's token usage into pipeline_state["tokens"].
+
+    The total survives re-assignments deliberately — it is the ticket's
+    lifetime AI cost, not just the latest run's."""
+    if not usage or not (usage.get("tokens_in") or usage.get("tokens_out")):
+        return
+    tokens = _get_state(ticket_id, owner).get("tokens") or {}
+    _update_state(ticket_id, owner, tokens={
+        "in": int(tokens.get("in") or 0) + int(usage.get("tokens_in") or 0),
+        "out": int(tokens.get("out") or 0) + int(usage.get("tokens_out") or 0),
+    })
 
 
 def _move(ticket_id: str, owner: Optional[str], new_status: str, actor: str) -> None:
@@ -471,11 +493,15 @@ async def _run_agent(
     owner: Optional[str], workspace: Optional[str], relevant: Set[str], disabled: Set[str],
     max_rounds: int,
     grace_task: str = "Summarize what you accomplished and what's still pending. Be concise.",
-) -> str:
+) -> Tuple[str, Optional[Dict]]:
     """Drive stream_agent_loop to completion, collecting the final text.
 
     Mirrors TaskScheduler._run_agent_loop: same event parsing + grace-summary
     fallback so a rounds-exhausted run still yields something.
+
+    Returns ``(text, usage)`` where usage is the loop's final token metrics
+    (``{"tokens_in": int, "tokens_out": int}``) or None if no metrics event
+    arrived (the grace-summary call is not counted — no usage is reported).
     """
     from src.agent_loop import stream_agent_loop
 
@@ -485,6 +511,7 @@ async def _run_agent(
     ]
     full_text = ""
     tool_results: List[str] = []
+    usage: Optional[Dict] = None
 
     async with _model_sem:
         async for event_str in stream_agent_loop(
@@ -514,6 +541,13 @@ async def _run_agent(
                         ts = data.get("stdout") or data.get("output") or data.get("result") or ""
                         if isinstance(ts, str) and ts.strip():
                             tool_results.append(f"[{data.get('tool', '?')}] {ts[:500]}")
+                    elif data.get("type") == "metrics":
+                        md = data.get("data") or {}
+                        try:
+                            usage = {"tokens_in": int(md.get("input_tokens") or 0),
+                                     "tokens_out": int(md.get("output_tokens") or 0)}
+                        except (TypeError, ValueError):
+                            usage = None
                 except (json.JSONDecodeError, KeyError):
                     pass
 
@@ -543,7 +577,7 @@ async def _run_agent(
             if tool_results:
                 full_text = "\n".join(tool_results[-5:])
 
-    return full_text or "(no output)"
+    return full_text or "(no output)", usage
 
 
 # ── Small text utilities ─────────────────────────────────────────────────────
@@ -674,16 +708,19 @@ def _resolve_stage(stage: str, owner: Optional[str]) -> Optional[Tuple[str, str,
 
 
 # ── Child ticket creation (reviewer EXTRA ideas) ─────────────────────────────
-def _create_child_ticket(owner: Optional[str], title: str, root_id: str, depth: int,
+def _create_child_ticket(owner: Optional[str], title: str,
                          parent_title: str = "", parent_id: Optional[str] = None,
-                         group_name: Optional[str] = None) -> Tuple[str, bool]:
+                         group_name: Optional[str] = None) -> str:
     """Create a follow-up ticket in New (source=agent), linked to its origin ticket.
 
-    Returns (id, enrolled)."""
+    The child is deliberately NOT enrolled in the pipeline. Reviewer extras
+    used to auto-run through the full three-stage pipeline (up to 5 per review,
+    two depth levels deep) — a single ticket could fan out into dozens of
+    model runs and burn the whole usage budget. Every extra idea now waits in
+    New until the user approves it via "Assign to AI"."""
     from core.database import SessionLocal, Ticket
     from sqlalchemy import func as _func
     from routes.ticket_routes import _log_event
-    enroll = depth <= MAX_DEPTH
     db = SessionLocal()
     try:
         cnt = db.query(_func.count(Ticket.id)).filter(Ticket.status == "New")
@@ -691,12 +728,6 @@ def _create_child_ticket(owner: Optional[str], title: str, root_id: str, depth: 
             cnt = cnt.filter(Ticket.owner == owner)
         position = cnt.scalar() or 0
         cid = str(uuid.uuid4())
-        state = None
-        if enroll:
-            state = json.dumps({
-                "enrolled": True, "stage": "formulator", "depth": depth,
-                "root": root_id, "status": "queued", "coder_retries": 0,
-            })
         # The child's Formulator sees only title+description — carry the full
         # idea text and the parent context over, not just a boilerplate line.
         desc = "Follow-up proposed by the Reviewer (out of scope of the original ticket"
@@ -705,7 +736,7 @@ def _create_child_ticket(owner: Optional[str], title: str, root_id: str, depth: 
         t = Ticket(
             id=cid, owner=owner, title=title[:200] or "Follow-up",
             description=desc,
-            status="New", position=position, source="agent", pipeline_state=state,
+            status="New", position=position, source="agent", pipeline_state=None,
             parent_id=parent_id,
             # Follow-ups stay in the parent's project group (same workspace folder).
             group_name=group_name,
@@ -716,14 +747,15 @@ def _create_child_ticket(owner: Optional[str], title: str, root_id: str, depth: 
             _log_event(db, cid, "linked", "Reviewer", field="parent", to_value=parent_id)
             _log_event(db, parent_id, "linked", "Reviewer", field="child", to_value=cid)
         db.commit()
-        return cid, enroll
+        return cid
     finally:
         db.close()
 
 
 # ── The stages ───────────────────────────────────────────────────────────────
-async def _run_stage(stage: str, ticket_id: str, owner: Optional[str], feedback: Optional[str] = None) -> str:
-    """Run one stage's agent. Returns the collected text. Caller handles routing.
+async def _run_stage(stage: str, ticket_id: str, owner: Optional[str],
+                     feedback: Optional[str] = None) -> Tuple[str, Optional[Dict]]:
+    """Run one stage's agent. Returns (text, token usage). Caller handles routing.
 
     Raises RuntimeError('__disabled__') / RuntimeError('__misconfig__:<msg>') for
     the caller to park/skip gracefully.
@@ -760,11 +792,20 @@ async def _run_stage(stage: str, ticket_id: str, owner: Optional[str], feedback:
     user = _build_user_message(stage, snap, workspace, feedback)
     relevant, disabled = _compute_tools(stage)
 
-    logger.info("ticket_pipeline: running %s on ticket %s (model=%s)", stage, ticket_id[:8], model)
+    # Settings override for the round cap (0/empty = stage default).
+    try:
+        max_rounds = int(cfg.get("max_rounds") or 0)
+    except (TypeError, ValueError):
+        max_rounds = 0
+    if max_rounds <= 0:
+        max_rounds = _STAGE_MAX_ROUNDS.get(stage, 15)
+
+    logger.info("ticket_pipeline: running %s on ticket %s (model=%s, max_rounds=%d)",
+                stage, ticket_id[:8], model, max_rounds)
     return await _run_agent(
         system=system, user=user, chat_url=chat_url, model=model, headers=headers,
         owner=owner, workspace=workspace, relevant=relevant, disabled=disabled,
-        max_rounds=_STAGE_MAX_ROUNDS.get(stage, 20),
+        max_rounds=max_rounds,
         grace_task=_GRACE_TASK.get(stage, "Summarize what you accomplished and what's still pending. Be concise."),
     )
 
@@ -788,7 +829,7 @@ async def _drive(ticket_id: str, owner: Optional[str]) -> None:
             _move(ticket_id, owner, "Working", name)
 
         try:
-            text = await _run_stage(stage, ticket_id, owner, feedback=feedback)
+            result = await _run_stage(stage, ticket_id, owner, feedback=feedback)
         except RuntimeError as e:
             msg = str(e)
             if msg == "__disabled__":
@@ -803,6 +844,13 @@ async def _drive(ticket_id: str, owner: Optional[str]) -> None:
                 return
             raise
 
+        # Tests may stub _run_stage with bare text; real runs return (text, usage).
+        text, usage = result if isinstance(result, tuple) else (result, None)
+        # Count every run against the ticket total — including empty/failed ones,
+        # whose input tokens were billed all the same.
+        _add_tokens(ticket_id, owner, usage)
+        meta = {"stage": stage, **usage} if usage else None
+
         # Stage succeeded — route by stage.
         if stage == "formulator":
             spec = text.strip()
@@ -811,9 +859,9 @@ async def _drive(ticket_id: str, owner: Optional[str]) -> None:
             # original ticket text (it is the coder's ONLY task source).
             if not _looks_empty(spec) and len(spec) >= 40:
                 _set_description(ticket_id, owner, spec, name)
-                _post_comment(ticket_id, name, "✎ Ticket reformulated (core task unchanged). → Ready\n" + _full(spec))
+                _post_comment(ticket_id, name, "✎ Ticket reformulated (core task unchanged). → Ready\n" + _full(spec), meta=meta)
             else:
-                _post_comment(ticket_id, name, "⚠️ The Formulator returned no usable spec — keeping the original description. → Ready")
+                _post_comment(ticket_id, name, "⚠️ The Formulator returned no usable spec — keeping the original description. → Ready", meta=meta)
             _move(ticket_id, owner, "Ready", name)
             feedback = None
             _update_state(ticket_id, owner, feedback=None)
@@ -831,18 +879,20 @@ async def _drive(ticket_id: str, owner: Optional[str]) -> None:
                 if coder_empty_runs <= CODER_EMPTY_RETRIES:
                     _post_comment(ticket_id, name,
                                   f"⚠️ The Coder model returned no output — retrying in "
-                                  f"{CODER_EMPTY_BACKOFF_S:.0f}s (attempt {coder_empty_runs}/{CODER_EMPTY_RETRIES}).")
+                                  f"{CODER_EMPTY_BACKOFF_S:.0f}s (attempt {coder_empty_runs}/{CODER_EMPTY_RETRIES}).",
+                                  meta=meta)
                     await asyncio.sleep(CODER_EMPTY_BACKOFF_S)
                     continue  # stage stays "coder"; reviewer feedback is preserved
                 _post_comment(ticket_id, name,
                               f"⚠️ The Coder model returned no output after {CODER_EMPTY_RETRIES + 1} attempts — "
                               "nothing was implemented. Pipeline paused; ticket moved back to Ready. "
-                              "Check the Coder model/endpoint (Settings → Ticket AI Agents), then re-assign to AI.")
+                              "Check the Coder model/endpoint (Settings → Ticket AI Agents), then re-assign to AI.",
+                              meta=meta)
                 _move(ticket_id, owner, "Ready", name)
                 _update_state(ticket_id, owner, status="error", stage=None)
                 return
             coder_empty_runs = 0
-            _post_comment(ticket_id, name, "🛠️ Implementation in the workspace complete. → Reviewable\n" + _full(text))
+            _post_comment(ticket_id, name, "🛠️ Implementation in the workspace complete. → Reviewable\n" + _full(text), meta=meta)
             _move(ticket_id, owner, "Reviewable", name)
             feedback = None
             _update_state(ticket_id, owner, feedback=None)
@@ -864,40 +914,37 @@ async def _drive(ticket_id: str, owner: Optional[str]) -> None:
                         "⚠️ The reviewer model did not return a usable VERDICT. Pipeline paused in Reviewable.\n"
                         "Tip: pick a more reliable/larger model for the reviewer (e.g. a qwen3 model), "
                         "or increase num_ctx on the Ollama server.",
+                        meta=meta,
                     )
                     _update_state(ticket_id, owner, status="error", stage=None)
                     stage = None
                     continue
             verdict, extras = _parse_verdict(text)
-            root_id = state.get("root") or ticket_id
-            depth = int(state.get("depth") or 0)
-            # Spawn child tickets for extra ideas.
+            # File child tickets for extra ideas — they NEVER run automatically;
+            # the user reviews each one and starts it via "Assign to AI".
             parent_snap = (_ticket_snapshot(ticket_id, owner) or {}) if extras else {}
             parent_title = parent_snap.get("title", "")
             for extra in extras:
-                cid, enrolled = _create_child_ticket(owner, extra, root_id, depth + 1,
-                                                     parent_title=parent_title, parent_id=ticket_id,
-                                                     group_name=parent_snap.get("group"))
-                if enrolled:
-                    _post_comment(ticket_id, name, f"➕ Extra idea → new ticket in New (runs automatically): {extra}")
-                    _spawn(_run_pipeline(cid, owner))
-                else:
-                    _post_comment(ticket_id, name, f"➕ Extra idea → new ticket in New (max depth reached, assign manually): {extra}")
+                _create_child_ticket(owner, extra,
+                                     parent_title=parent_title, parent_id=ticket_id,
+                                     group_name=parent_snap.get("group"))
+                _post_comment(ticket_id, name,
+                              f"➕ Extra idea → new ticket in New (assign it to the AI manually to run it): {extra}")
 
             if verdict == "PASS":
-                _post_comment(ticket_id, name, "✅ Review passed – specification met. → Done\n" + _full(text))
+                _post_comment(ticket_id, name, "✅ Review passed – specification met. → Done\n" + _full(text), meta=meta)
                 _move(ticket_id, owner, "Done", name)
                 _update_state(ticket_id, owner, status="done", stage=None)
                 stage = None
             else:
                 retries = int(state.get("coder_retries") or 0)
                 if retries >= MAX_CODER_RETRIES:
-                    _post_comment(ticket_id, name, f"🚧 Review '{verdict}' after {retries} revisions – please check manually. (stays in Reviewable)\n" + _full(text))
+                    _post_comment(ticket_id, name, f"🚧 Review '{verdict}' after {retries} revisions – please check manually. (stays in Reviewable)\n" + _full(text), meta=meta)
                     _update_state(ticket_id, owner, status="error")
                     stage = None
                 else:
                     feedback = _review_feedback(text) or _short(text, max_lines=8, max_chars=1000)
-                    _post_comment(ticket_id, name, f"🔁 Review '{verdict}' – back to the Coder (attempt {retries + 1}/{MAX_CODER_RETRIES}). → Ready\n" + _full(feedback))
+                    _post_comment(ticket_id, name, f"🔁 Review '{verdict}' – back to the Coder (attempt {retries + 1}/{MAX_CODER_RETRIES}). → Ready\n" + _full(feedback), meta=meta)
                     _move(ticket_id, owner, "Ready", name)
                     state = _update_state(ticket_id, owner, coder_retries=retries + 1, feedback=feedback)
                     stage = "coder"
@@ -966,16 +1013,27 @@ def is_active(ticket_id: str) -> bool:
 
 
 def missing_config() -> List[str]:
-    """Return human-readable names of stages that are not enabled+configured."""
-    missing = []
+    """Return human-readable blockers that prevent starting the pipeline.
+
+    A DISABLED stage is not a blocker — the pipeline skips it (`_skip_stage`),
+    so e.g. a coder-only setup is perfectly runnable. A stage blocks only when
+    it is enabled but unusable: no endpoint, or the coder without a workspace.
+    All stages disabled means there is nothing to run — that IS a blocker."""
+    blockers = []
+    any_enabled = False
     for stage in STAGES:
         cfg = get_stage_config(stage)
         name = cfg.get("name") or stage.capitalize()
-        if not cfg.get("enabled") or not (cfg.get("endpoint_id") or "").strip():
-            missing.append(name)
+        if not cfg.get("enabled"):
+            continue
+        any_enabled = True
+        if not (cfg.get("endpoint_id") or "").strip():
+            blockers.append(name)
         elif stage == "coder" and not _coder_workspace():
-            missing.append(f"{name} (Workspace)")
-    return missing
+            blockers.append(f"{name} (Workspace)")
+    if not any_enabled:
+        blockers.append("all stages disabled — enable at least one")
+    return blockers
 
 
 async def stop(ticket_id: str, owner: Optional[str]) -> bool:
@@ -999,7 +1057,7 @@ async def stop(ticket_id: str, owner: Optional[str]) -> bool:
     return False
 
 
-async def enroll_and_start(ticket_id: str, owner: Optional[str], depth: int = 0) -> bool:
+async def enroll_and_start(ticket_id: str, owner: Optional[str]) -> bool:
     """Enrol a New ticket into the pipeline and kick off the Formulator in the background.
 
     Returns False if the concurrency cap is hit (caller maps to HTTP 429).
@@ -1010,8 +1068,7 @@ async def enroll_and_start(ticket_id: str, owner: Optional[str], depth: int = 0)
         return False
     _update_state(
         ticket_id, owner,
-        enrolled=True, stage="formulator", depth=depth,
-        root=(_get_state(ticket_id, owner).get("root") or ticket_id),
+        enrolled=True, stage="formulator",
         status="queued", coder_retries=0, feedback=None,
     )
     _spawn(_run_pipeline(ticket_id, owner))

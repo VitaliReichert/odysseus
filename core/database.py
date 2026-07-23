@@ -1100,6 +1100,30 @@ def _migrate_add_pipeline_state_column():
             pass
 
 
+def _migrate_add_ticket_comment_meta_column():
+    """Add meta column to ticket_comments if it doesn't exist (AI token usage)."""
+    import sqlite3
+    db_path = DATABASE_URL.replace("sqlite:///", "")
+    if not os.path.exists(db_path):
+        return
+    conn = None
+    try:
+        conn = sqlite3.connect(db_path)
+        cursor = conn.execute("PRAGMA table_info(ticket_comments)")
+        columns = [row[1] for row in cursor.fetchall()]
+        if columns and "meta" not in columns:
+            conn.execute("ALTER TABLE ticket_comments ADD COLUMN meta TEXT")
+            conn.commit()
+            logging.getLogger(__name__).info("Migrated: added 'meta' column to ticket_comments")
+    except Exception as e:
+        logging.getLogger(__name__).warning(f"ticket_comments meta migration failed: {e}")
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 def _migrate_add_ticket_group_column():
     """Add group_name column to tickets if it doesn't exist (ticket groups)."""
     import sqlite3
@@ -1891,6 +1915,9 @@ class TicketComment(TimestampMixin, Base):
     ticket_id = Column(String, ForeignKey("tickets.id", ondelete="CASCADE"), nullable=False, index=True)
     author    = Column(String, nullable=True)   # username or "agent"
     body      = Column(Text, nullable=False)
+    # Server-written JSON side data (never user input), e.g. the AI pipeline's
+    # per-stage token usage: {"stage": "coder", "tokens_in": 123, "tokens_out": 45}
+    meta      = Column(Text, nullable=True)
 
 
 class TicketEvent(TimestampMixin, Base):
@@ -2153,6 +2180,7 @@ def init_db():
     _migrate_add_pipeline_state_column()
     _migrate_add_ticket_parent_id_column()
     _migrate_add_ticket_group_column()
+    _migrate_add_ticket_comment_meta_column()
 
 
 def _migrate_backfill_task_folders():

@@ -1381,6 +1381,22 @@ def _is_anthropic_oauth(headers) -> bool:
     return False
 
 
+def _messages_char_size(chat_messages) -> int:
+    """Rough char count of the textual message content, for cache gating."""
+    total = 0
+    for m in chat_messages:
+        c = m.get("content")
+        if isinstance(c, str):
+            total += len(c)
+        elif isinstance(c, list):
+            for blk in c:
+                if isinstance(blk, dict):
+                    t = blk.get("text") or blk.get("content")
+                    if isinstance(t, str):
+                        total += len(t)
+    return total
+
+
 def _build_anthropic_payload(model, messages, temperature, max_tokens, stream=False, tools=None, oauth_identity=False):
     """Convert OpenAI-style messages to Anthropic format."""
     system_parts = []
@@ -1481,6 +1497,35 @@ def _build_anthropic_payload(model, messages, temperature, max_tokens, stream=Fa
             # The breakpoint caches all tool defs preceding it in the request.
             anthropic_tools[-1]["cache_control"] = {"type": "ephemeral"}
             payload["tools"] = anthropic_tools
+    # Cache the conversation history as well: a rolling breakpoint on the LAST
+    # message lets the next agent round re-read the whole prior transcript from
+    # cache. The agent loop re-sends the full (growing) history every round;
+    # with only the system/tools breakpoints above, the history is the one
+    # UNcached part of the request and quickly dominates cost — every fetched
+    # page and command dump gets re-billed on every subsequent round. As a
+    # cache read it is ~90% cheaper and barely counts against subscription
+    # usage limits. Anthropic allows 4 breakpoints per request; system + tools
+    # use two, this is the third. Gate like the system block: agentic calls
+    # (tools present) always reuse the prefix next round; otherwise only mark
+    # a transcript already big enough that the write premium pays back.
+    if chat_messages and (tools or _messages_char_size(chat_messages) > 8000):
+        last_content = chat_messages[-1].get("content")
+        if isinstance(last_content, str):
+            if last_content.strip():
+                chat_messages[-1]["content"] = [{
+                    "type": "text", "text": last_content,
+                    "cache_control": {"type": "ephemeral"},
+                }]
+        elif isinstance(last_content, list) and last_content:
+            blk = last_content[-1]
+            if (isinstance(blk, dict)
+                    and blk.get("type") in ("text", "tool_result", "tool_use", "image")
+                    and not (blk.get("type") == "text" and not (blk.get("text") or "").strip())):
+                # Copy instead of mutating: the content converter reuses the
+                # caller's block dicts, and sticking cache_control onto the
+                # caller's history would re-send stale breakpoints on every
+                # later round (past 4 breakpoints Anthropic hard-400s).
+                last_content[-1] = {**blk, "cache_control": {"type": "ephemeral"}}
     return payload
 
 def _build_anthropic_headers(headers):

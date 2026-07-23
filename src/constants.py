@@ -75,6 +75,12 @@ MAX_OUTPUT_CHARS = int(os.getenv("ODYSSEUS_MAX_TOOL_OUTPUT_CHARS") or 10_000)   
 WEB_MAX_OUTPUT_CHARS = int(os.getenv("ODYSSEUS_WEB_MAX_OUTPUT_CHARS") or 40_000)  # cap for web_search/web_fetch output
 MAX_READ_CHARS = 20_000         # cap for read_file / document preview
 MAX_DIFF_LINES = 400            # cap for edit_file unified-diff display
+# Mid-run transcript compaction for the agent loop: once a single agent run's
+# message history exceeds this many characters, tool outputs from OLDER rounds
+# are trimmed to a stub (the model can always re-run the tool). The loop
+# re-sends the whole history every round, so without this every old fetched
+# page / command dump keeps getting re-billed until the run ends. 0 disables.
+AGENT_HISTORY_COMPACT_CHARS = int(os.getenv("ODYSSEUS_AGENT_HISTORY_COMPACT_CHARS") or 160_000)
 
 # web_fetch response-size policy (#3812). MAX_OUTPUT_CHARS above only trims
 # what the agent SEES; these caps bound what the server downloads, parses,

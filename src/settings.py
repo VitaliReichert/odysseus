@@ -53,14 +53,18 @@ DEFAULT_SETTINGS = {
     # live here — POST /api/auth/settings only persists keys present in
     # DEFAULT_SETTINGS (routes/auth_routes.py set_settings), so an unknown key
     # would be silently dropped.
+    # max_rounds: per-stage agent-loop round cap; 0 = use the stage default
+    # (_STAGE_MAX_ROUNDS in src/ticket_pipeline.py). The main token lever.
     "ticket_agents": {
         "formulator": {"enabled": False, "name": "Formulator",
-                       "system_prompt": "", "endpoint_id": "", "model": ""},
+                       "system_prompt": "", "endpoint_id": "", "model": "",
+                       "max_rounds": 0},
         "coder":      {"enabled": False, "name": "Coder",
                        "system_prompt": "", "endpoint_id": "", "model": "",
-                       "workspace": ""},
+                       "workspace": "", "max_rounds": 0},
         "reviewer":   {"enabled": False, "name": "Reviewer",
-                       "system_prompt": "", "endpoint_id": "", "model": ""},
+                       "system_prompt": "", "endpoint_id": "", "model": "",
+                       "max_rounds": 0},
     },
     # Public base URL used to build clickable deep-links in outgoing alerts
     # (e.g., urgency alert email). Example: "https://chat.example.com"

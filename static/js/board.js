@@ -1045,15 +1045,30 @@ function _openNewGroupDialog(cbs) {
   }).catch(() => { /* suggestions are optional */ });
 }
 
+function _fmtTok(n) {
+  n = Number(n) || 0;
+  return n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1) + 'k' : String(n);
+}
+
+// Ticket-total AI token usage (accumulated in pipeline_state.tokens by the
+// pipeline across all stage runs, including retries and re-assignments).
+function _aiTokensHtml(ps) {
+  const tok = ps && ps.tokens;
+  if (!tok || (!tok.in && !tok.out)) return '';
+  return `<span class="board-card-meta" title="Total AI tokens spent on this ticket (input / output)">Σ ${_fmtTok(tok.in)} in / ${_fmtTok(tok.out)} out</span>`;
+}
+
 function _aiSectionHtml(t) {
   const ps = _pipelineState(t);
   const running = _isAiRunning(t);
+  const tokHtml = _aiTokensHtml(ps);
   if (running) {
     const stage = ps.stage ? _esc(ps.stage) : 'AI';
     return `
       <div class="board-ai-box" id="bd-ai-box">
         <span class="board-ai-pill"><span class="board-ai-dot"></span>✦ AI working…</span>
         <span class="board-card-meta" id="bd-ai-status">Stage: ${stage}</span>
+        ${tokHtml}
         <span style="flex:1"></span>
         <button class="board-btn" id="bd-stop-ai" title="Stop the AI pipeline for this ticket">⏹ Stop</button>
       </div>`;
@@ -1065,6 +1080,7 @@ function _aiSectionHtml(t) {
       <div class="board-ai-box" id="bd-ai-box">
         <button class="board-btn" id="bd-assign-ai" title="Assign the AI pipeline to this ticket">✦ Assign to AI</button>
         <span class="board-card-meta" id="bd-ai-status">${ps && ps.status === 'stopped' ? '⏹ previous run stopped' : ''}</span>
+        ${tokHtml}
       </div>`;
   }
   // Enrolled but not currently running → surface the parked/errored/finished state.
@@ -1076,7 +1092,12 @@ function _aiSectionHtml(t) {
     return `
       <div class="board-ai-box" id="bd-ai-box">
         <span class="board-card-meta" id="bd-ai-status">${label}${detail}</span>
+        ${tokHtml}
       </div>`;
+  }
+  // Finished (done) pipelines keep their cost visible.
+  if (tokHtml) {
+    return `<div class="board-ai-box" id="bd-ai-box">${tokHtml}</div>`;
   }
   return '';
 }
@@ -1167,11 +1188,16 @@ function _linkRowHtml(l, kind) {
 }
 
 function _commentHtml(c) {
+  const m = c.meta;
+  const tok = (m && (m.tokens_in || m.tokens_out))
+    ? `<span class="board-card-meta" title="AI tokens for this stage run (input / output)">⛁ ${_fmtTok(m.tokens_in)} in / ${_fmtTok(m.tokens_out)} out</span>`
+    : '';
   return `
     <div class="board-comment" data-id="${_esc(c.id)}">
       <div class="board-comment-head">
         <span class="board-comment-author">${_esc(c.author || 'unknown')}</span>
         <span>· ${_esc(_timeAgo(c.created_at))}</span>
+        ${tok}
         <button class="board-comment-del" data-id="${_esc(c.id)}" title="Delete">🗑</button>
       </div>
       <div class="board-comment-body board-md">${_md(c.body)}</div>

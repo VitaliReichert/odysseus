@@ -2331,6 +2331,7 @@ async function initTicketAgents() {
       ep: el('set-ta-' + stage + '-ep'),
       model: el('set-ta-' + stage + '-model'),
       prompt: el('set-ta-' + stage + '-prompt'),
+      rounds: el('set-ta-' + stage + '-rounds'),
       workspace: stage === 'coder' ? el('set-ta-coder-workspace') : null,
     };
   }
@@ -2350,6 +2351,8 @@ async function initTicketAgents() {
         system_prompt: (c.prompt && c.prompt.value) || '',
         endpoint_id: (c.ep && c.ep.value) || '',
         model: (c.model && c.model.value) || '',
+        // 0 = use the stage default round cap (backend _STAGE_MAX_ROUNDS)
+        max_rounds: (c.rounds && parseInt(c.rounds.value, 10)) || 0,
       };
       if (stage === 'coder') cfg.workspace = (c.workspace && c.workspace.value.trim()) || '';
       out[stage] = cfg;
@@ -2395,6 +2398,7 @@ async function initTicketAgents() {
     if (c.prompt) c.prompt.value = cfg.system_prompt || '';
     if (c.ep && cfg.endpoint_id) c.ep.value = cfg.endpoint_id;
     fillModels(c.model, c.ep ? c.ep.value : '', cfg.model || '');
+    if (c.rounds) c.rounds.value = cfg.max_rounds > 0 ? cfg.max_rounds : '';
     if (c.workspace) c.workspace.value = cfg.workspace || '';
 
     if (c.ep) c.ep.addEventListener('change', function() { fillModels(c.model, c.ep.value, ''); save(); });
@@ -2402,6 +2406,7 @@ async function initTicketAgents() {
     if (c.enabled) c.enabled.addEventListener('change', save);
     if (c.name) c.name.addEventListener('change', save);
     if (c.prompt) c.prompt.addEventListener('change', save);
+    if (c.rounds) c.rounds.addEventListener('change', save);
     if (c.workspace) c.workspace.addEventListener('change', save);
   });
 
