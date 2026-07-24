@@ -1881,7 +1881,8 @@ class Ticket(TimestampMixin, Base):
     # Chat session spawned when an AI is asked to work a ticket (future use).
     agent_session_id = Column(String, nullable=True)
     # JSON blob driving the "Assign to AI" pipeline (src/ticket_pipeline.py):
-    # {enrolled, stage, depth, root, claim, status, coder_retries}. NULL = never
+    # {enrolled, stage, depth, root, claim, status, coder_retries, spec_retries,
+    # feedback, tokens}. NULL = never
     # assigned to the AI pipeline. Server-owned — the client never writes it.
     pipeline_state = Column(Text, nullable=True)
     # Name of the TicketGroup this ticket belongs to (soft reference like owner,

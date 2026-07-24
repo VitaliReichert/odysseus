@@ -47,10 +47,15 @@ Windows is not actively tested. Docker on Linux or a Linux/macOS manual install 
 Run the smallest relevant checks for your change:
 
 ```bash
-python -m pytest
+python -m pytest tests/test_<area-you-changed>*.py
 python -m py_compile app.py routes/*.py src/*.py
 node --check static/js/<file-you-changed>.js
 ```
+
+For the full suite use `scripts/run-tests.sh` instead of a bare `python -m pytest`:
+one process running all 700+ test files accumulates gigabytes of RSS and gets
+OOM-killed near the end; the script runs the suite in chunked processes that
+stay below ~300 MB each.
 
 For Docker-related changes:
 

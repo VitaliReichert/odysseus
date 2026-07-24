@@ -12,8 +12,9 @@ Three role agents drive a ticket across the fixed columns
   Reviewable.
 - **Reviewer** verifies that exactly the spec was implemented (adds nothing),
   files follow-up tickets for good extra ideas (they wait in New until the
-  user assigns them manually), and moves the ticket to Done (PASS) or back to
-  Ready for a bounded coder retry (FAIL/CHANGES).
+  user assigns them manually), and moves the ticket to Done (PASS), back to
+  Ready for a bounded coder retry (FAIL/CHANGES), or back to New for a bounded
+  Formulator re-spec when the specification itself is unusable (RESPEC).
 
 Design notes:
 - **Harness-authoritative**: this module owns every column transition and
@@ -45,6 +46,8 @@ STAGES = ("formulator", "coder", "reviewer")
 
 # Guards
 MAX_CODER_RETRIES = 2       # reviewer FAIL/CHANGES bounces to the coder at most this many times
+MAX_SPEC_RETRIES = 1        # reviewer RESPEC bounces to the formulator at most this many times
+                            # (each re-spec restarts the whole F->C->R chain, so keep it tight)
 CODER_EMPTY_RETRIES = 2     # extra coder attempts after an empty model response
 CODER_EMPTY_BACKOFF_S = 20.0  # wait before each empty-response retry (rides out rate-limit bursts)
 MAX_ACTIVE_PIPELINES = 3    # soft cap on concurrent pipelines (Semaphore(1) still serialises model work)
@@ -69,7 +72,9 @@ CORE_PREAMBLE = {
         "spec. Never state a path or name you have not verified. You also have bash/python for "
         "inspection: run commands freely, and install any helper tools you need for analysis "
         "(pip install, apt-get install, npm install — the system is yours, like a normal dev machine). "
-        "Just do not modify the project files in the workspace: your deliverable is the spec, not code.\n"
+        "Just do not modify the project files in the workspace: your deliverable is the spec, not code. "
+        "Leave git alone: do not read the git history or run git commands — ground the spec in the "
+        "files as they are on disk right now; commits are exclusively the user's business.\n"
         "If the ticket refers to earlier work or assumes context you cannot see ('again', 'like "
         "before', 'you installed the wrong package') use ticket_lookup: list the board, then view "
         "the relevant ticket(s) — their descriptions, comments and history — and carry the facts "
@@ -123,6 +128,9 @@ CORE_PREAMBLE = {
         "(an explanation, guide, concept, write-up — not code), create it with the create_document "
         "tool so it appears in the user's document library. Use workspace files only for code and "
         "for files the spec explicitly places in the workspace.\n"
+        "GIT IS OFF-LIMITS: never commit, branch, tag, push or otherwise touch git — the user alone "
+        "decides if and when anything is committed. Do not read the git history for context either; "
+        "everything you need is in the spec and the files on disk.\n"
         "Do NOT move the ticket or change its status — the system "
         "handles column transitions. When finished, end your reply with a SHORT bullet-point summary "
         "(what you changed, what you verified — for a created document, include its exact title)."
@@ -135,6 +143,10 @@ CORE_PREAMBLE = {
         "The shell is not sandboxed: installing tools or dependencies on the system that you need to "
         "run the code or its tests (pip/apt-get/npm install) is allowed and encouraged — never fail a "
         "criterion just because a dependency was missing on your side.\n"
+        "GIT IS NOT EVIDENCE: never use git (log, diff, show, status, blame) to judge the work. "
+        "Nothing in this pipeline commits — the user alone manages commits — so a clean working tree "
+        "or an unrelated last commit says NOTHING about what the coder did. Judge only the files as "
+        "they exist in the workspace right now, and by running them.\n"
         "If the spec builds on earlier tickets and you need their context, read them with the "
         "read-only ticket_lookup tool (list, then view — includes comments and history).\n"
         "If the spec references a URL as its source, web_fetch that page and verify the result against "
@@ -154,12 +166,18 @@ CORE_PREAMBLE = {
         "You may add one 'EXTRA: <short title> — <one sentence>' line per good OUT-OF-SCOPE idea (each "
         "becomes a separate ticket the user can approve; extras are never run automatically). "
         "Never put required fixes in EXTRA lines.\n"
-        "Your reply MUST END with a line that is exactly one of these three:\n"
+        "Your reply MUST END with a line that is exactly one of these four:\n"
         "VERDICT: PASS\n"
         "VERDICT: FAIL\n"
         "VERDICT: CHANGES\n"
+        "VERDICT: RESPEC\n"
         "PASS = every criterion MET, nothing missing; CHANGES = mostly correct but specific fixes are "
-        "needed; FAIL = core task not implemented or fundamentally broken. If you are unsure, or you "
+        "needed; FAIL = core task not implemented or fundamentally broken; RESPEC = the SPECIFICATION "
+        "itself is unusable — no verifiable acceptance criteria, an exploration narrative instead of "
+        "requirements, or contradictory/missing core requirements — so no coder attempt can fix it and "
+        "the ticket must go back to the Formulator. When you choose RESPEC, add a section "
+        "'SPEC PROBLEMS:' listing concretely what the Formulator must fix; use RESPEC only for spec "
+        "defects, never for implementation gaps (those are FAIL/CHANGES). If you are unsure, or you "
         "could not verify a criterion, choose CHANGES — never PASS. Do NOT move the ticket or change "
         "its status — the system does that."
     ),
@@ -179,8 +197,8 @@ _GRACE_TASK = {
     "coder": "Summarize what you changed and what is still pending, as short bullet points.",
     "reviewer": (
         "Give your final review NOW from what you inspected: one MET/NOT MET line per acceptance "
-        "criterion, then end with 'VERDICT: PASS', 'VERDICT: FAIL' or 'VERDICT: CHANGES'. "
-        "If you could not verify enough, use VERDICT: CHANGES."
+        "criterion, then end with 'VERDICT: PASS', 'VERDICT: FAIL', 'VERDICT: CHANGES' or "
+        "'VERDICT: RESPEC' (spec unusable). If you could not verify enough, use VERDICT: CHANGES."
     ),
 }
 
@@ -449,6 +467,13 @@ def _build_user_message(stage: str, snap: Dict, workspace: Optional[str], feedba
         msg = f"# Ticket to reformulate\n\nTitle: {title}\n\nCurrent description:\n{desc}"
         if workspace:
             msg += f"\n\nWorkspace directory (inspect it to ground your spec in the real code — do not modify it): {workspace}{group_note}"
+        if feedback:
+            msg += (
+                "\n\nThe Reviewer REJECTED the previous specification (it is the current description "
+                "above). Write a proper spec this time — the core task stays the one the original "
+                "ticket asked for (see the comments/history if needed). Fix exactly these problems:\n"
+                f"{feedback}"
+            )
         return msg + _comments_block(snap)
     if stage == "coder":
         msg = (
@@ -612,7 +637,7 @@ def _full(text: str) -> str:
 
 # Line-anchored so a stray "…change verdict: pass once fixed" in prose can't flip
 # a FAIL to PASS. The reviewer preamble puts "VERDICT: …" on its own line.
-_VERDICT_RE = re.compile(r"^\s*verdict\s*[:\-]\s*(pass|fail|changes)", re.I | re.M)
+_VERDICT_RE = re.compile(r"^\s*verdict\s*[:\-]\s*(pass|fail|changes|respec)", re.I | re.M)
 _EXTRA_RE = re.compile(r"^\s*extra\s*[:\-]\s*(.+?)\s*$", re.I | re.M)
 
 # Markers of a non-answer: _run_agent's placeholder, or the LLM core's canned
@@ -646,16 +671,21 @@ def _review_feedback(text: str) -> str:
     A head-cut via _short() would keep only the FIRST lines — but the reviewer
     puts its REQUIRED CHANGES list at the END, right before the verdict, so
     the coder would get generic notes and lose the actual fix list.
+
+    No display trim here: this text is the next stage's ONLY view of the
+    review (and the bounce comment's body), so a 1500-char cap cut the fix
+    list mid-sentence. Guard only against runaways, tail-first — the end
+    (REQUIRED CHANGES / SPEC PROBLEMS) is the part the next stage needs.
     """
     lines = [ln for ln in (text or "").splitlines()
              if not _VERDICT_RE.match(ln) and not _EXTRA_RE.match(ln)]
     out = "\n".join(lines).strip()
-    if len(out) > 1500:
-        out = out[:1500].rstrip() + "…"
+    if len(out) > _COMMENT_MAX_CHARS:
+        out = "[… start truncated]\n" + out[-_COMMENT_MAX_CHARS:].lstrip()
     return out
 
 
-_VERDICT_WORD_RE = re.compile(r"\b(pass|fail|changes)\b", re.I)
+_VERDICT_WORD_RE = re.compile(r"\b(pass|fail|changes|respec)\b", re.I)
 
 
 async def _extract_verdict(ticket_id: str, owner: Optional[str], review_text: str) -> Optional[str]:
@@ -675,13 +705,18 @@ async def _extract_verdict(ticket_id: str, owner: Optional[str], review_text: st
     review = (review_text or "").strip()
     if _looks_empty(review):
         review = "(the reviewer produced no written notes)"
+    # Tail-cut the review, not head-cut: the reviewer's conclusion (NOT MET
+    # lines, REQUIRED CHANGES/SPEC PROBLEMS) sits at the END of its notes.
+    if len(review) > 4000:
+        review = "[… start truncated]\n" + review[-4000:].lstrip()
     prompt = (
         "Grade whether a coding task was correctly implemented.\n\n"
-        f"SPECIFICATION:\n{spec[:1500]}\n\n"
-        f"REVIEWER NOTES:\n{review[:1500]}\n\n"
-        "Answer with EXACTLY ONE WORD on a single line — one of: PASS, FAIL, CHANGES.\n"
+        f"SPECIFICATION:\n{spec[:3000]}\n\n"
+        f"REVIEWER NOTES:\n{review}\n\n"
+        "Answer with EXACTLY ONE WORD on a single line — one of: PASS, FAIL, CHANGES, RESPEC.\n"
         "PASS = spec fully and correctly implemented. FAIL = not implemented or broken. "
-        "CHANGES = mostly done but needs fixes. Output only the word."
+        "CHANGES = mostly done but needs fixes. RESPEC = the specification itself is unusable "
+        "(no verifiable criteria / not an implementable spec). Output only the word."
     )
     try:
         from src.task_endpoint import task_llm_call_async
@@ -936,6 +971,28 @@ async def _drive(ticket_id: str, owner: Optional[str]) -> None:
                 _move(ticket_id, owner, "Done", name)
                 _update_state(ticket_id, owner, status="done", stage=None)
                 stage = None
+            elif verdict == "RESPEC":
+                # The spec itself is unusable — no coder retry can fix that.
+                # Bounce to the Formulator (bounded) with the reviewer's notes,
+                # and give the fresh spec a full set of coder attempts.
+                respecs = int(state.get("spec_retries") or 0)
+                if respecs >= MAX_SPEC_RETRIES:
+                    _post_comment(ticket_id, name,
+                                  f"🚧 Review 'RESPEC' after {respecs} re-spec(s) – the specification is still "
+                                  "unusable; please check manually. (stays in Reviewable)\n" + _full(text),
+                                  meta=meta)
+                    _update_state(ticket_id, owner, status="error")
+                    stage = None
+                else:
+                    feedback = _review_feedback(text) or _short(text, max_lines=8, max_chars=1000)
+                    _post_comment(ticket_id, name,
+                                  f"📝 Review 'RESPEC' – the specification is unusable; back to the Formulator "
+                                  f"(re-spec {respecs + 1}/{MAX_SPEC_RETRIES}). → New\n" + _full(feedback),
+                                  meta=meta)
+                    _move(ticket_id, owner, "New", name)
+                    state = _update_state(ticket_id, owner, spec_retries=respecs + 1,
+                                          coder_retries=0, feedback=feedback)
+                    stage = "formulator"
             else:
                 retries = int(state.get("coder_retries") or 0)
                 if retries >= MAX_CODER_RETRIES:
@@ -1069,7 +1126,7 @@ async def enroll_and_start(ticket_id: str, owner: Optional[str]) -> bool:
     _update_state(
         ticket_id, owner,
         enrolled=True, stage="formulator",
-        status="queued", coder_retries=0, feedback=None,
+        status="queued", coder_retries=0, spec_retries=0, feedback=None,
     )
     _spawn(_run_pipeline(ticket_id, owner))
     return True
