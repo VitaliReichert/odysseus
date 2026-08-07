@@ -36,6 +36,11 @@ python-dateutil
 # fetch across Radicale, Nextcloud, Apple, Fastmail; we'd be reinventing
 # the protocol without it.
 caldav
+# WebSocket client for the /vscode reverse proxy (routes/vscode_routes.py).
+# code-server drives its terminals, file watching, and the whole extension host
+# over a WebSocket, so the editor is a static page without this. Installing it
+# also upgrades uvicorn's own WebSocket implementation from wsproto.
+websockets
 cryptography
 bcrypt
 mcp

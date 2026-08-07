@@ -67,6 +67,10 @@ services:
       # in Settings → Ticket AI Agents is left empty (matches the bind mount
       # above, so agent-written code lands on the host under ./workspace).
       - ODYSSEUS_TICKET_WORKSPACE=${ODYSSEUS_TICKET_WORKSPACE:-/app/workspace}
+      # Browser VS Code (the /vscode panel): the code-server sidecar below.
+      # Blank it to fall back to a code-server binary on the host instead.
+      - ODYSSEUS_VSCODE_URL=${ODYSSEUS_VSCODE_URL-http://code-server:8080}
+      - ODYSSEUS_VSCODE_ENABLED=${ODYSSEUS_VSCODE_ENABLED:-1}
       - ODYSSEUS_SCRIPT_HOST=${ODYSSEUS_SCRIPT_HOST:-localhost}
       - ODYSSEUS_CHAT_UPLOAD_MAX_BYTES=${ODYSSEUS_CHAT_UPLOAD_MAX_BYTES:-10485760}
       - ODYSSEUS_GALLERY_UPLOAD_MAX_BYTES=${ODYSSEUS_GALLERY_UPLOAD_MAX_BYTES:-104857600}
@@ -104,6 +108,55 @@ services:
     group_add:
       - video
       - ${RENDER_GID:-render}
+
+  # Browser VS Code — the /vscode panel in the Odysseus UI.
+  #
+  # NO port is published on purpose. Odysseus reverse-proxies this container
+  # same-origin under /vscode and admin-gates every request
+  # (routes/vscode_routes.py), which is the only thing standing between the
+  # network and an IDE with an integrated terminal. `--auth none` is safe ONLY
+  # under that condition: publish a port here and you have handed out an
+  # unauthenticated shell into this container.
+  #
+  # The workspace is mounted at the SAME path as in the odysseus container
+  # (/app/workspace) so folder paths mean the same thing on both sides. To edit
+  # anything else, add it here under a path that matches the odysseus side.
+  code-server:
+    image: ${ODYSSEUS_VSCODE_IMAGE:-docker.io/codercom/code-server:latest}
+    # Files written from the editor land on the host as this user, matching the
+    # odysseus container so the two don't fight over the workspace.
+    user: "${PUID:-1000}:${PGID:-1000}"
+    environment:
+      # Everything code-server writes goes under the mounted state dir, so it
+      # survives a recreate and never needs the image's own /home/coder.
+      - HOME=/app/vscode/home
+      - CODE_SERVER_CONFIG=/app/vscode/config.yaml
+      # Extension marketplace. code-server cannot use Microsoft's (licensed for
+      # Microsoft products only) — Open VSX is the open registry it ships with.
+      - SERVICE_URL=https://open-vsx.org/vscode/gallery
+      - ITEM_URL=https://open-vsx.org/vscode/item
+    command:
+      - "--auth"
+      - "none"
+      - "--bind-addr"
+      - "0.0.0.0:8080"
+      - "--disable-telemetry"
+      - "--disable-update-check"
+      - "--disable-workspace-trust"
+      - "--user-data-dir"
+      - "/app/vscode/user-data"
+      - "--extensions-dir"
+      - "/app/vscode/extensions"
+      - "/app/workspace"
+    volumes:
+      - ${APP_WORKSPACE_DIR:-./workspace}:/app/workspace:z
+      # Settings, keybindings, and installed extensions.
+      - ${APP_DATA_DIR:-./data}/vscode:/app/vscode:z
+    depends_on:
+      # The odysseus entrypoint chowns ./data to PUID:PGID — starting after it
+      # means code-server finds its state dir writable on a first run.
+      - odysseus
+    restart: unless-stopped
 
   chromadb:
     image: docker.io/chromadb/chroma:latest

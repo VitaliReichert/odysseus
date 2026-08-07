@@ -786,6 +786,10 @@ app.include_router(setup_cookbook_routes())
 from routes.workspace_routes import setup_workspace_routes
 app.include_router(setup_workspace_routes())
 
+# Browser VS Code — control API plus the same-origin /vscode proxy to code-server
+from routes.vscode_routes import setup_vscode_routes
+app.include_router(setup_vscode_routes())
+
 # Hardware model fitting (cookbook "What Fits?" tab)
 from routes.hwfit_routes import setup_hwfit_routes
 app.include_router(setup_hwfit_routes())
@@ -922,6 +926,12 @@ async def serve_board(request: Request):
 
 @app.get("/library")
 async def serve_library(request: Request):
+    return await serve_index(request)
+
+# The editor panel deep-links to /code, not /vscode — the latter is the proxy
+# mount and every path under it belongs to code-server.
+@app.get("/code")
+async def serve_code(request: Request):
     return await serve_index(request)
 
 @app.get("/backgrounds")
@@ -1281,6 +1291,16 @@ async def _shutdown_event():
         await mcp_manager.disconnect_all()
     except Exception as e:
         logger.warning(f"MCP shutdown error: {e}")
+    # Stop the managed code-server (no-op for the container sidecar) and drop the
+    # proxy's keep-alive pool. Without this the editor outlives Odysseus and keeps
+    # its port bound, so the next start can't spawn its own.
+    try:
+        from routes.vscode_routes import close_http_client
+        from services.vscode import manager as vscode_manager
+        vscode_manager.stop()
+        await close_http_client()
+    except Exception as e:
+        logger.warning(f"code-server shutdown error: {e}")
     logger.info("Application shutdown complete")
 
 

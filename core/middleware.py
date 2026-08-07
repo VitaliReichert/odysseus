@@ -73,6 +73,11 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         is_document_pdf_preview = path.startswith("/api/document/") and path.endswith("/render-pdf")
         # Visual report pages are self-contained HTML — need inline scripts + external images
         is_report = path.startswith("/api/research/report/")
+        # Proxied code-server (browser VS Code). The workbench ships its own CSP
+        # and needs 'unsafe-eval' + blob: workers that our app policy forbids, so
+        # its responses keep the upstream's headers untouched — we only make sure
+        # the Odysseus panel may frame it.
+        is_vscode = path == "/vscode" or path.startswith("/vscode/")
 
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
@@ -95,6 +100,13 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
                 "connect-src 'self'; "
                 "frame-ancestors 'none'"
             )
+        elif is_vscode:
+            # Same-origin only: the editor may be embedded by Odysseus itself and
+            # by nothing else. The proxy already strips the upstream's
+            # X-Frame-Options, which would otherwise contradict this.
+            response.headers["X-Frame-Options"] = "SAMEORIGIN"
+            if "content-security-policy" not in {k.lower() for k in response.headers.keys()}:
+                response.headers["Content-Security-Policy"] = "frame-ancestors 'self'"
         elif is_tool_render:
             # Skip framing headers for tools.
             pass

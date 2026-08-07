@@ -442,8 +442,54 @@ Key settings:
 | `ODYSSEUS_EMAIL_COMPOSE_UPLOAD_MAX_BYTES` | `26214400` | Email compose attachment cap in bytes (25 MB). |
 | `ODYSSEUS_STT_MAX_AUDIO_BYTES` | `26214400` | Speech-to-text audio cap in bytes (25 MB). |
 | `ODYSSEUS_ICS_MAX_BYTES` | `10485760` | Calendar `.ics` import cap in bytes (10 MB). |
+| `ODYSSEUS_VSCODE_ENABLED` | `true` | Browser VS Code panel. Set false to hide it and start nothing. |
+| `ODYSSEUS_VSCODE_URL` | -- | A code-server Odysseus should not manage. Docker Compose sets this to the `code-server` sidecar. |
+| `ODYSSEUS_VSCODE_IMAGE` | `docker.io/codercom/code-server:latest` | Sidecar image; pin a tag to stop tracking `latest`. |
+| `ODYSSEUS_VSCODE_BIN` | auto-detected | Path to a local `code-server` binary (native runs). |
+| `ODYSSEUS_VSCODE_PORT` | `8442` | Loopback port for the managed `code-server` (native runs). |
+| `ODYSSEUS_VSCODE_FOLDER` | `ODYSSEUS_TICKET_WORKSPACE`, else `$HOME` | Folder the editor opens when no chat workspace is set. |
 
 All upload-limit vars are validated (must be a positive integer) and optional; an invalid value fails fast at startup.
+
+### Browser VS Code
+
+The **VS Code** panel embeds Coder's [code-server](https://github.com/coder/code-server) —
+a real VS Code with extensions, an integrated terminal, and Git — and points it at your
+workspace, so you can read and edit the code the agents just wrote without leaving the app.
+
+Odysseus reverse-proxies it same-origin under `/vscode`, so the session cookie carries over
+and no extra port is published or tunnelled. Two ways to provide the editor, picked
+automatically:
+
+- **Docker** — the `code-server` service in `docker-compose.yml`. Nothing to configure. It
+  mounts the workspace at `/app/workspace`, the same path the app container uses, so folder
+  paths mean the same thing on both sides. To edit anything else, add it to **both** services
+  under a matching path.
+- **Native** — no `ODYSSEUS_VSCODE_URL` set: Odysseus starts a local `code-server` on
+  loopback when you open the panel and stops it on shutdown. Install it once with
+  `curl -fsSL https://code-server.dev/install.sh | sh` (Windows: `npm install -g code-server`).
+
+Settings, keybindings, and installed extensions persist in `data/vscode/`.
+
+Three things worth knowing:
+
+- **"code-server is being accessed in an insecure context" on a LAN/Tailscale URL.** The
+  workbench warns when `window.isSecureContext` is false, and webviews and the clipboard
+  really are restricted there. The proxy is same-origin, so the iframe inherits this from the
+  Odysseus page itself: only HTTPS and the literal loopback names (`localhost`, `127.0.0.1`,
+  `::1`) count as secure — a hostname that merely *resolves* to 127.0.0.1, like
+  `mybox.local`, does not. On the machine running Odysseus, open `http://localhost:7000`
+  instead of the LAN IP and the warning is gone. From other devices, serve over HTTPS (see
+  *HTTPS + LAN/Tailscale exposure*) — the same fix as for the copy buttons. Note that
+  switching host changes the origin, so you log in again.
+- **Extensions come from [Open VSX](https://open-vsx.org)**, not Microsoft's marketplace,
+  which is licensed for Microsoft's own products. Most open-source extensions are there;
+  Microsoft-published ones (Pylance, the C# debugger, Copilot) are not.
+- **The panel is admin-only, on every request.** An IDE with a terminal is shell access, so
+  it is gated exactly like the shell tools, and the WebSocket re-checks the session itself.
+  The `code-server` process runs with `--auth none` — safe only because it binds loopback
+  (native) or publishes no port (Docker) and is reachable solely through that gate. Do not
+  publish its port.
 
 ### Built-in MCP servers (optional setup)
 

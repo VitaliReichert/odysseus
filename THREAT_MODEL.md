@@ -30,6 +30,7 @@ Odysseus is designed for **trusted users on a private network**, not public expo
 | Model serving | ✓ | ✗ |
 | Vault | ✓ | ✗ |
 | Settings | ✓ | ✗ |
+| Browser VS Code (`/vscode`) | ✓ | ✗ |
 
 Non-admin defaults are in `core/auth.py:DEFAULT_PRIVILEGES`. Tool enforcement is in `src/tool_security.py:NON_ADMIN_BLOCKED_TOOLS`. Any tool whose name starts with `mcp__` is also blocked for non-admins. Admins always get full access regardless of stored privilege values.
 
@@ -64,9 +65,21 @@ External content that reaches the LLM is treated as untrusted via `src/prompt_se
 
 `core/middleware.py:SecurityHeadersMiddleware` sets headers on every response:
 
-- `X-Frame-Options: DENY` + `frame-ancestors 'none'` on all routes except tool-render iframes (which are sandboxed at the HTML level).
+- `X-Frame-Options: DENY` + `frame-ancestors 'none'` on all routes except tool-render iframes (which are sandboxed at the HTML level) and `/vscode` (see below).
 - `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer` everywhere.
 - **CSP:** nonce-based `script-src 'self' 'nonce-{nonce}' https://cdn.jsdelivr.net`. `style-src 'unsafe-inline'` is intentionally kept — `static/index.html` ships inline `<style>` blocks and JS modules set `style=""` attributes at runtime. Inline styles do not execute script so the risk is visual-only. Removing this requires templating the HTML files and auditing all JS-set style attributes.
+
+## Browser VS Code (`/vscode`)
+
+`routes/vscode_routes.py` reverse-proxies a `code-server` instance same-origin. code-server is a full IDE with an integrated terminal, so **proxy access is equivalent to shell access as the Odysseus user** — it is gated exactly like `/api/shell/*`:
+
+- `require_admin` runs on **every** proxied request, not only the initial document. A non-admin cannot fetch the workbench or drive its APIs.
+- The **WebSocket route validates the session cookie itself**. Starlette runs `BaseHTTPMiddleware` for `http` scopes only, so `AuthMiddleware` never sees a WebSocket; a socket route that assumed otherwise would be unauthenticated. Bearer tokens are deliberately not accepted — an API token must not reach an interactive IDE.
+- The upstream runs with `--auth none`. This is safe **only** because it is unreachable except through that gate: loopback-bound in native mode, and no published port for the Compose sidecar. Publishing its port hands out an unauthenticated shell.
+- Framing is narrowed rather than widened: `/vscode` responses get `X-Frame-Options: SAMEORIGIN`, the proxy strips the upstream's own `X-Frame-Options`, and any upstream `frame-ancestors` is rewritten to `'self'` so the workbench's CSP (which needs `unsafe-eval` and `blob:` workers) survives without letting a third-party page frame an IDE.
+- `Origin`/`Referer` are rewritten to the upstream's own origin, since code-server's cross-origin handshake check cannot see through the proxy. That check is defence-in-depth against CSWSH from a browser; the admin gate is the actual control.
+
+Extensions are installed from Open VSX into `data/vscode/extensions`. A VS Code extension is arbitrary code running as the app user — the same trust level as the terminal it sits next to.
 
 ## Known Gaps
 

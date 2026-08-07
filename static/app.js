@@ -26,6 +26,7 @@ import tasksModule from './js/tasks.js?v=20260630tasksactivity';
 import calendarModule from './js/calendar.js';
 import notesModule from './js/notes.js';
 import boardModule from './js/board.js';
+import vscodeModule from './js/vscode.js';
 import adminModule from './js/admin.js';
 import settingsModule from './js/settings.js';
 // Eagerly bind unified minimize/restore behavior across all tool modals.
@@ -173,6 +174,7 @@ function initRailHoverLabels() {
     'rail-notes': 'Notes',
     'rail-tasks': 'Tasks',
     'rail-board': 'Board',
+    'rail-vscode': 'VS Code',
     'rail-theme': 'Theme',
     'rail-settings': 'Settings',
   };
@@ -1112,6 +1114,15 @@ function initializeEventListeners() {
     });
   }
 
+  // VS Code (code-server) tool button. Stays hidden until the auth check below
+  // confirms admin — the editor's terminal makes it shell-equivalent.
+  const toolVSCodeBtn = el('tool-vscode-btn');
+  if (toolVSCodeBtn) {
+    toolVSCodeBtn.addEventListener('click', () => {
+      if (vscodeModule) vscodeModule.togglePanel();
+    });
+  }
+
   // URL-based panel routing — bookmark /calendar, /notes, /cookbook etc
   // and the matching tool opens automatically on page load.
   const urlPath = window.location.pathname;
@@ -1235,6 +1246,7 @@ function initializeEventListeners() {
     '/gallery':  () => document.getElementById('tool-gallery-btn')?.click(),
     '/tasks':    () => document.getElementById('tool-tasks-btn')?.click(),
     '/board':    () => document.getElementById('tool-board-btn')?.click(),
+    '/code':     () => vscodeModule && vscodeModule.openPanel(),
     '/library':  () => sessionModule && sessionModule.openLibrary && sessionModule.openLibrary(),
   };
   const _opener = _routeOpen[urlPath];
@@ -1325,6 +1337,12 @@ function initializeEventListeners() {
     .then(d => {
       window._isAdmin = !!d.is_admin;
       if (d.is_admin && userBarAdmin) userBarAdmin.style.display = '';
+      // VS Code entries ship hidden and only appear for admins — every
+      // /api/vscode and /vscode route 403s for anyone else, so showing the
+      // launcher to a regular user would only offer them a dead end.
+      if (d.is_admin) {
+        document.querySelectorAll('.vscode-admin-entry').forEach(elm => { elm.style.display = ''; });
+      }
       const userBarName = el('user-bar-name');
       const userBarAvatar = el('user-bar-avatar');
       if (userBarName && d.username) {
@@ -3672,6 +3690,7 @@ function startOdysseusApp() {
     'rail-gallery':   'tool-gallery-btn',
     'rail-tasks':     'tool-tasks-btn',
     'rail-board':     'tool-board-btn',
+    'rail-vscode':    'tool-vscode-btn',
     'rail-calendar':  'tool-calendar-btn',
     'rail-notes':     'tool-notes-btn',
     'rail-memory':    'tool-memory-btn',

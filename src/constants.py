@@ -53,6 +53,10 @@ SKILLS_DIR = os.path.join(DATA_DIR, "skills")
 GALLERY_DIR = os.path.join(DATA_DIR, "gallery")
 GALLERY_UPLOADS_DIR = os.path.join(DATA_DIR, "gallery_uploads")
 MEMORY_VECTORS_DIR = os.path.join(DATA_DIR, "memory_vectors")
+# code-server (browser VS Code) state: its user-data dir (settings, keybindings,
+# UI layout) and installed extensions. Under DATA_DIR so they survive a restart
+# and a container recreate, exactly like every other persisted directory.
+VSCODE_DIR = os.path.join(DATA_DIR, "vscode")
 
 # Paths with an intentional dedicated env override, defaulting under DATA_DIR.
 MAIL_ATTACHMENTS_DIR = os.getenv("ODYSSEUS_MAIL_ATTACHMENTS_DIR", os.path.join(DATA_DIR, "mail-attachments"))
