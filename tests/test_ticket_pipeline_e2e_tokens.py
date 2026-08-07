@@ -121,14 +121,17 @@ def test_full_pipeline_records_usage_and_files_unenrolled_child(fake_loop):
     finally:
         db.close()
 
-    # Per-stage usage on the stage comments, in pipeline order.
-    assert metas == [
-        {"stage": "formulator", "tokens_in": 1000, "tokens_out": 100},
-        {"stage": "coder", "tokens_in": 2000, "tokens_out": 200},
-        {"stage": "reviewer", "tokens_in": 3000, "tokens_out": 300},
+    # Per-stage usage on the stage comments, in pipeline order. The model and
+    # endpoint ride along so the board can price the run.
+    assert [(m["stage"], m["tokens_in"], m["tokens_out"]) for m in metas] == [
+        ("formulator", 1000, 100),
+        ("coder", 2000, 200),
+        ("reviewer", 3000, 300),
     ]
+    assert all(m["model"] and m["endpoint"] for m in metas)
     # Lifetime total on the ticket.
-    assert tp._get_state(tid, None).get("tokens") == {"in": 6000, "out": 600}
+    totals = tp._get_state(tid, None).get("tokens")
+    assert (totals["in"], totals["out"]) == (6000, 600)
 
     # max_rounds: coder overridden via settings (7), others on stage defaults.
     rounds = {c["stage"]: c["kwargs"]["max_rounds"] for c in fake_loop}
@@ -172,4 +175,5 @@ def test_coder_only_pipeline_runs_to_done(fake_loop, monkeypatch, tmp_path):
     assert "Stage 'Reviewer' is disabled" in joined
     assert "Implementation in the workspace complete" in joined
     # Only the coder consumed tokens.
-    assert tp._get_state(tid, None).get("tokens") == {"in": 2000, "out": 200}
+    totals = tp._get_state(tid, None).get("tokens")
+    assert (totals["in"], totals["out"]) == (2000, 200)

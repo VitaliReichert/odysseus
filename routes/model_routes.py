@@ -325,8 +325,15 @@ _PROVIDER_CURATED = {
         "gpt-image-1.5", "gpt-image-1", "dall-e-3", "tts-1", "whisper-1",
     ],
     "anthropic": [
-        "claude-sonnet-4", "claude-opus-4", "claude-haiku-4",
-        "claude-sonnet-4-5", "claude-haiku-3-5",
+        # Family prefixes rather than pinned generations: "claude-opus"
+        # matches every current AND future generation (claude-opus-4-8,
+        # claude-opus-5, …), so a newly released model shows up in the
+        # curated list without a code change. The generation-pinned entries
+        # this replaces hid every model newer than sonnet-4-5. The bare
+        # "claude-" tail catches entirely new family names (the way
+        # fable/mythos once appeared). Order = display priority.
+        "claude-opus", "claude-sonnet", "claude-haiku",
+        "claude-fable", "claude-mythos", "claude-",
     ],
     "zai": [
         "glm-5", "glm-5.1", "glm-5v-turbo", "glm-4.7", "glm-4.7-flash",
@@ -422,6 +429,17 @@ def _curate_models(model_ids, provider):
     curated_list = _PROVIDER_CURATED.get(provider)
     if not curated_list:
         return model_ids, []
+    # Anthropic's /v1/models lists most models twice — alias (claude-opus-4-8)
+    # plus dated snapshot (claude-opus-4-8-20260101). Demote a snapshot to
+    # "extra" when its alias is present, so the curated list stays one entry
+    # per model (mirrors claude_subscription.fetch_available_models).
+    demoted = set()
+    if provider == "anthropic":
+        idset = set(model_ids)
+        for mid in model_ids:
+            match = re.match(r"^(.*)-\d{8}$", mid)
+            if match and match.group(1) in idset:
+                demoted.add(mid)
     curated = []
     extra = []
     def _best_match_idx(mid):
@@ -433,7 +451,7 @@ def _curate_models(model_ids, provider):
         return best_i
 
     for mid in model_ids:
-        if _best_match_idx(mid) >= 0:
+        if mid not in demoted and _best_match_idx(mid) >= 0:
             curated.append(mid)
         else:
             extra.append(mid)

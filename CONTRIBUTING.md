@@ -49,7 +49,11 @@ Run the smallest relevant checks for your change:
 ```bash
 python -m pytest tests/test_<area-you-changed>*.py
 python -m py_compile app.py routes/*.py src/*.py
-node --check static/js/<file-you-changed>.js
+# JS: static/app.js and everything it imports are ES MODULES — check with
+# module semantics (bare `node --check file.js` parses classic-script mode
+# and misses module-only errors like duplicate top-level declarations):
+cp static/js/<file-you-changed>.js /tmp/check.mjs && node --check /tmp/check.mjs
+python -m pytest tests/test_js_module_duplicate_decls.py
 ```
 
 For the full suite use `scripts/run-tests.sh` instead of a bare `python -m pytest`:

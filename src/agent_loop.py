@@ -2455,6 +2455,9 @@ def _compute_final_metrics(
     prep_timings: Optional[Dict[str, float]] = None,
     backend_gen_tps: float = 0,
     backend_prefill_tps: float = 0,
+    cache_read_tokens: int = 0,
+    cache_write_tokens: int = 0,
+    rounds_used: int = 0,
 ) -> dict:
     """Compute token counts, TPS, and build the final metrics dict."""
     if has_real_usage:
@@ -2495,6 +2498,18 @@ def _compute_final_metrics(
         "usage_source": "real" if has_real_usage else "estimated",
         "model": model,
     }
+    # Prompt-cache traffic is billed input at its own rates (read 0.1x, write
+    # 1.25x) and lives OUTSIDE input_tokens. Reported separately so callers can
+    # price it correctly instead of seeing a cached round as ~50 input tokens.
+    if cache_read_tokens or cache_write_tokens:
+        metrics["cache_read_input_tokens"] = cache_read_tokens
+        metrics["cache_creation_input_tokens"] = cache_write_tokens
+    # How much of the round budget the run actually used, and how much work it
+    # did. Cheap to carry and the first thing you want when a run misbehaves:
+    # "24 of 25 rounds, 61 tool calls" reads very differently from "3 rounds".
+    if rounds_used:
+        metrics["agent_rounds"] = rounds_used
+    metrics["tool_calls"] = len(tool_events or [])
     if backend_prefill_tps and backend_prefill_tps > 0:
         metrics["prefill_tps"] = round(backend_prefill_tps, 2)
     if prep_timings:
@@ -3353,6 +3368,8 @@ async def stream_agent_loop(
     _verifier_instruction = _extract_last_user_message(messages)
     real_input_tokens = 0   # Accumulated real usage from API
     real_output_tokens = 0
+    real_cache_read_tokens = 0   # cached prefix served back (billed at 0.1x)
+    real_cache_write_tokens = 0  # cache writes (billed at 1.25x)
     last_round_input_tokens = 0  # Last round's input tokens (for context % peak)
     has_real_usage = False
     backend_gen_tps = 0      # backend-reported true gen speed (llama.cpp timings)
@@ -3378,6 +3395,14 @@ async def stream_agent_loop(
     # that *can't* call the tool from looping forever.
     _intent_nudge_count = 0
     _MAX_INTENT_NUDGES = 2
+    # Truncated-call retry: a native tool call whose JSON arguments were cut
+    # off mid-stream (round hit max_tokens — e.g. write_file carrying a whole
+    # HTML page) converts to NO tool block, so the round would otherwise pass
+    # as a "final answer" and the action would be dropped silently. Capped
+    # like the intent nudges so a model that can't split its call ends the
+    # run instead of burning every remaining round on identical truncations.
+    _truncated_call_retries = 0
+    _MAX_TRUNCATED_RETRIES = 2
 
     # "I said I would, then didn't" detector. The pattern that breaks debug
     # loops on weak models (deepseek-v4-flash mid-2026): the model writes
@@ -3410,7 +3435,9 @@ async def stream_agent_loop(
     # so the user can resume instead of the turn silently stalling.
     _exhausted_rounds = False
 
+    _rounds_used = 0
     for round_num in range(1, max_rounds + 1):
+        _rounds_used = round_num
         round_response = ""
         round_reasoning = ""  # reasoning_content deltas (DeepSeek-thinking, vLLM --reasoning-parser)
         native_tool_calls = []  # populated if model uses function calling
@@ -3588,6 +3615,8 @@ async def stream_agent_loop(
                         round_input = u.get("input_tokens", 0)
                         real_input_tokens += round_input
                         real_output_tokens += u.get("output_tokens", 0)
+                        real_cache_read_tokens += u.get("cache_read_input_tokens", 0) or 0
+                        real_cache_write_tokens += u.get("cache_creation_input_tokens", 0) or 0
                         last_round_input_tokens = round_input
                         has_real_usage = True
                         # Backend-reported TRUE generation speed (llama.cpp
@@ -3734,6 +3763,37 @@ async def stream_agent_loop(
             is_api_model=(_is_api_model and not guide_only),
             allow_fenced_for_api=_ody_doc_finetune_mode,
         )
+
+        # The model DID act, but every native call failed to convert — its
+        # arguments JSON was cut off when the round hit max_tokens. Ending the
+        # run here would silently drop the action (the ticket coder "completed"
+        # three times while its truncated write_file never created the file).
+        # Feed the failure back and let the model redo the action in smaller
+        # pieces; the tool_use block is deliberately NOT echoed into history
+        # (a dangling/unparseable call breaks the next provider request).
+        if (native_tool_calls and not tool_blocks and not _force_answer
+                and _truncated_call_retries < _MAX_TRUNCATED_RETRIES):
+            _truncated_call_retries += 1
+            _names = ", ".join(sorted({tc.get("name", "?") for tc in native_tool_calls}))
+            logger.warning(
+                f"[agent] round {round_num}: native call(s) [{_names}] failed to convert "
+                f"(arguments truncated, likely max_tokens) — asking the model to retry in "
+                f"smaller pieces (attempt {_truncated_call_retries}/{_MAX_TRUNCATED_RETRIES})")
+            if round_response.strip():
+                messages.append({"role": "assistant", "content": round_response})
+            messages.append({
+                "role": "user",
+                "content": (
+                    f"SYSTEM NOTE: your {_names} tool call was CUT OFF by the output token "
+                    "limit before its arguments were complete — it was NOT executed; nothing "
+                    "was written or run. Redo the action now in SMALLER steps that each fit "
+                    "the limit: e.g. write_file with the first portion of the content, then "
+                    "append the remaining portions in separate edit_file/bash-append calls. "
+                    "Do not apologize or explain — just emit the smaller tool calls."
+                ),
+            })
+            yield f'data: {json.dumps({"type": "agent_step", "round": round_num + 1})}\n\n'
+            continue
         if _ody_doc_stream_create_mode and tool_blocks:
             create_idx = next(
                 (idx for idx, block in enumerate(tool_blocks) if block.tool_type == "create_document"),
@@ -4643,6 +4703,9 @@ async def stream_agent_loop(
         prep_timings=prep_timings,
         backend_gen_tps=backend_gen_tps,
         backend_prefill_tps=backend_prefill_tps,
+        cache_read_tokens=real_cache_read_tokens,
+        cache_write_tokens=real_cache_write_tokens,
+        rounds_used=_rounds_used,
     )
     metrics["requested_model"] = requested_model
     yield f"data: {json.dumps({'type': 'metrics', 'data': metrics})}\n\n"

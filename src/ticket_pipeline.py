@@ -40,9 +40,16 @@ import re
 import uuid
 from typing import Dict, List, Optional, Set, Tuple
 
+from src.constants import TICKET_DEBUG_STATS
+
 logger = logging.getLogger(__name__)
 
 STAGES = ("formulator", "coder", "reviewer")
+
+# The coder's cross-run memory, at the workspace root (for a grouped ticket that
+# is the group's own project folder, so notes stay per project). Dotfile on
+# purpose: it is our bookkeeping, not part of the project being built.
+NOTES_FILENAME = ".ticket-notes.md"
 
 # Guards
 MAX_CODER_RETRIES = 2       # reviewer FAIL/CHANGES bounces to the coder at most this many times
@@ -50,11 +57,50 @@ MAX_SPEC_RETRIES = 1        # reviewer RESPEC bounces to the formulator at most 
                             # (each re-spec restarts the whole F->C->R chain, so keep it tight)
 CODER_EMPTY_RETRIES = 2     # extra coder attempts after an empty model response
 CODER_EMPTY_BACKOFF_S = 20.0  # wait before each empty-response retry (rides out rate-limit bursts)
+CODER_CAP_CONTINUATIONS = 2  # extra coder runs after the agent loop hits its round cap
+# Handed back to a coder that ran out of rounds. It keeps its workspace, so the
+# job is to resume — not to restart and redo everything from scratch.
+_CONTINUE_FEEDBACK = (
+    "You ran out of steps in your previous run — the task is NOT finished and nothing was "
+    "reviewed or shipped. Your workspace edits from that run are still there. Re-check the "
+    "current state of the files first, then finish the remaining work and VERIFY it actually "
+    "works before you stop. Do not start over, and do not spend your budget on optional "
+    "detours (installing extra system packages, browser stacks, unrelated refactors) — if a "
+    "verification tool is unavailable, note that in your final message and move on.\n\n"
+    "This is where your previous run stopped:"
+)
 MAX_ACTIVE_PIPELINES = 3    # soft cap on concurrent pipelines (Semaphore(1) still serialises model work)
 # Default per-stage agent-loop round caps. Deliberately tight: the loop
 # re-sends the whole transcript every round, so the cap is the pipeline's main
 # token lever. Override per stage via settings ticket_agents.<stage>.max_rounds.
 _STAGE_MAX_ROUNDS = {"formulator": 10, "coder": 25, "reviewer": 15}
+# Per-round OUTPUT budget for stage agents. stream_agent_loop's 4096-token
+# default cut a coder's single write_file (a whole HTML page in one call)
+# mid-JSON: the call never parsed, nothing was executed, and the run ended
+# as if complete. Well under every current Claude/Ollama output ceiling.
+_STAGE_MAX_TOKENS = 16384
+
+# Reasoning effort for the formulator's SPEC-SYNTHESIS call. The exploration
+# loop must run thinking-off (the agent loop keeps history in OpenAI format
+# and cannot replay Anthropic thinking blocks across tool rounds), so the
+# deep reasoning happens in one tool-less call that writes the final spec
+# from the exploration notes. A sharper spec is the main lever for getting
+# good results out of a smaller coder model. Override per stage via settings
+# ticket_agents.<stage>.effort ("low"…"max", or "off" to skip synthesis);
+# non-Anthropic stage models ignore the effort and just get the extra
+# synthesis pass.
+_EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
+_STAGE_DEFAULT_EFFORT = {"formulator": "xhigh"}
+
+
+def _stage_effort(stage: str) -> str:
+    """Validated effort level for a stage ('' = disabled)."""
+    raw = str(get_stage_config(stage).get("effort") or "").strip().lower()
+    if raw in _EFFORT_LEVELS:
+        return raw
+    if raw in ("off", "none", "disabled", "0"):
+        return ""
+    return _STAGE_DEFAULT_EFFORT.get(stage, "")
 
 # Fixed, NON-editable core-task preamble prepended to each stage's editable
 # system prompt. Encodes each role's invariant so the operator's prompt can only
@@ -114,11 +160,15 @@ CORE_PREAMBLE = {
         "inside the bound workspace directory, using the file and shell tools. Call get_workspace first. "
         "Work through the spec's Steps in order, satisfy every Acceptance criterion, and respect its "
         "Out-of-scope section — add nothing extra. Where feasible, run the code / tests to verify "
-        "your work. Project files you create or change must stay inside the workspace, but the shell "
-        "is NOT sandboxed: you may and should install anything the task needs on the system "
-        "(pip install, apt-get install, npm install, downloading tools — like Claude Code on a dev "
-        "machine). Never refuse or skip a step because it needs a system install; install it and "
-        "continue. If the ticket itself asks you to install or set up a tool, doing that IS the task.\n"
+        "your work. Project files you create or change must stay inside the workspace.\n"
+        "WHAT YOU CAN INSTALL: you run UNPRIVILEGED — there is no root and no sudo. `apt-get install` "
+        "and anything else writing outside your home or the workspace FAILS with a permission error, "
+        "every time; retrying it only burns your remaining steps. What does work, and what you should "
+        "use: `pip install --user` (persists across restarts), `npm install` inside the workspace, and "
+        "downloading tools into the workspace or ~/.local/bin. If the ticket itself asks you to "
+        "install or set up a tool, doing that IS the task — do it the unprivileged way. If a step "
+        "genuinely needs a system package you cannot install, say so plainly in your summary and "
+        "finish everything else; do not fight the permission error.\n"
         "When the spec gives exact install commands or package names, run EXACTLY those — never "
         "substitute a similarly-named package or a different package manager. After installing a "
         "tool, RUN it (e.g. --help or a smoke test) to prove it is the tool the spec describes. If "
@@ -131,6 +181,22 @@ CORE_PREAMBLE = {
         "GIT IS OFF-LIMITS: never commit, branch, tag, push or otherwise touch git — the user alone "
         "decides if and when anything is committed. Do not read the git history for context either; "
         "everything you need is in the spec and the files on disk.\n"
+        "ORIENT WITH `graphify` BEFORE YOU GREP: the workspace already has a current code knowledge "
+        "graph — the system builds it before you start and refreshes it when you finish, so you never "
+        "need to create it. `graphify query \"<question>\"` returns a scoped subgraph — the files, "
+        "symbols and relationships that answer it — which is far cheaper and more complete than "
+        "grepping your way through the tree. Use `graphify explain \"<concept>\"` for one concept and "
+        "`graphify path \"<A>\" \"<B>\"` for how two things connect. Only if you have rewritten a lot "
+        "mid-run and need an up-to-date map is `graphify update .` worth a step. Fall back to grep for "
+        "exact strings, or when the graph comes up short.\n"
+        "WORKING NOTES — your only memory between runs: the workspace holds a file "
+        f"`{NOTES_FILENAME}`. READ IT FIRST (it may not exist yet — that is fine, create it). It is "
+        "what earlier runs learned about this project: how it is laid out, its conventions, what was "
+        "already tried, and what failed and why. Every run starts from an empty conversation, so "
+        "anything not written there is lost — including your own findings once this run ends. Keep it "
+        "SHORT and true: fix entries that turned out wrong, delete what no longer applies, and do not "
+        "log a play-by-play of what you did. Record only what would save the next run real time, and "
+        "update it BEFORE you finish — especially if you are running low on steps.\n"
         "Do NOT move the ticket or change its status — the system "
         "handles column transitions. When finished, end your reply with a SHORT bullet-point summary "
         "(what you changed, what you verified — for a created document, include its exact title)."
@@ -368,14 +434,40 @@ def _add_tokens(ticket_id: str, owner: Optional[str], usage: Optional[Dict]) -> 
     """Accumulate a stage run's token usage into pipeline_state["tokens"].
 
     The total survives re-assignments deliberately — it is the ticket's
-    lifetime AI cost, not just the latest run's."""
-    if not usage or not (usage.get("tokens_in") or usage.get("tokens_out")):
+    lifetime AI cost, not just the latest run's.
+
+    Cached input is tracked separately because it is billed at its own rates
+    (read 0.1x, write 1.25x). Folding it into "in" would over-bill by ~10x;
+    dropping it — which is what happened before — under-reported a whole
+    25-round coder run as 50 input tokens.
+
+    ``per_model`` keys the same counters by model + endpoint so the UI can
+    price a multi-stage ticket whose stages ran on different models, and skip
+    local/subscription endpoints that cost nothing per token.
+    """
+    if not usage:
+        return
+    if not (usage.get("tokens_in") or usage.get("tokens_out") or usage.get("cache_read")):
         return
     tokens = _get_state(ticket_id, owner).get("tokens") or {}
-    _update_state(ticket_id, owner, tokens={
-        "in": int(tokens.get("in") or 0) + int(usage.get("tokens_in") or 0),
-        "out": int(tokens.get("out") or 0) + int(usage.get("tokens_out") or 0),
-    })
+    fields = (("in", "tokens_in"), ("out", "tokens_out"),
+              ("cache_read", "cache_read"), ("cache_write", "cache_write"),
+              # Lifetime effort alongside lifetime spend: how many agent rounds
+              # and tool calls this ticket has cost across all its stage runs.
+              ("rounds", "rounds"), ("tool_calls", "tool_calls"))
+    merged = {key: int(tokens.get(key) or 0) + int(usage.get(src) or 0) for key, src in fields}
+
+    per_model = dict(tokens.get("per_model") or {})
+    model = str(usage.get("model") or "").strip() or "unknown"
+    entry = dict(per_model.get(model) or {})
+    for key, src in fields:
+        entry[key] = int(entry.get(key) or 0) + int(usage.get(src) or 0)
+    if usage.get("endpoint"):
+        entry["endpoint"] = usage["endpoint"]
+    per_model[model] = entry
+    merged["per_model"] = per_model
+
+    _update_state(ticket_id, owner, tokens=merged)
 
 
 def _move(ticket_id: str, owner: Optional[str], new_status: str, actor: str) -> None:
@@ -434,12 +526,33 @@ def _ticket_snapshot(ticket_id: str, owner: Optional[str], comment_limit: int = 
             .order_by(TicketComment.created_at.asc())
             .all()
         )
+        def _parse_skills(raw) -> List[str]:
+            if not raw:
+                return []
+            try:
+                return [s for s in json.loads(raw) if isinstance(s, str) and s.strip()]
+            except (json.JSONDecodeError, TypeError):
+                return []
+
+        # Effective skills = the ticket's own + the group's defaults (a group
+        # default applies to EVERY ticket in the group), deduped, ticket first.
+        skills = _parse_skills(getattr(t, "skills", None))
+        group_name = getattr(t, "group_name", None)
+        if group_name:
+            from routes.ticket_routes import _get_group
+            g = _get_group(db, owner, group_name)
+            seen = {s.lower() for s in skills}
+            for s in _parse_skills(getattr(g, "skills", None) if g else None):
+                if s.lower() not in seen:
+                    seen.add(s.lower())
+                    skills.append(s)
         return {
             "id": t.id,
             "title": t.title or "(untitled)",
             "description": t.description or "",
             "status": t.status,
             "group": getattr(t, "group_name", None),
+            "skills": skills,
             "comments": [{"author": c.author or "?", "body": c.body} for c in comments[-comment_limit:]],
         }
     finally:
@@ -447,6 +560,92 @@ def _ticket_snapshot(ticket_id: str, owner: Optional[str], comment_limit: int = 
 
 
 # ── Prompt building ─────────────────────────────────────────────────────────
+# A skill the user deliberately attached goes into the stage prompt WHOLE.
+# Cutting one mid-procedure leaves the agent to rediscover the rest by poking
+# around the skill directory, or to silently miss it. These caps are a runaway
+# guard, not a routine trim: the largest skill in a normal library is ~14k
+# chars, so they only bite on something pathological.
+_SKILL_MAX_CHARS = 60_000          # per skill
+_SKILLS_TOTAL_MAX_CHARS = 120_000  # across every skill attached to one ticket
+_SKILL_MIN_CHARS = 2_000           # below this a clipped skill is noise — omit it instead
+
+
+def _clip_skill(content: str, limit: int, name: str) -> str:
+    """Clip an oversized SKILL.md, telling the agent what it is missing.
+
+    The result never exceeds `limit` — the pointer note is charged against it —
+    so a caller can subtract the returned length from a running budget.
+    """
+    if len(content) <= limit:
+        return content
+    note = (
+        f"\n\n… [truncated — this skill exceeds the per-ticket context budget. "
+        f"The complete SKILL.md, and the skill's references/ and scripts/, are on "
+        f"disk in the skill library under the name '{name}'.]"
+    )
+    return content[:max(0, limit - len(note))].rstrip() + note
+
+
+def _skills_context(stage: str, skill_names: List[str], owner: Optional[str]) -> str:
+    """Context block for the skills attached to a ticket, appended per stage.
+
+    The coder and reviewer receive the FULL SKILL.md content (the coder must
+    follow the procedure, the reviewer must verify adherence). The formulator
+    only gets the names — the coder gets the text directly, so the spec need
+    not (and should not) inline it. Missing/deleted skills are skipped.
+    """
+    names = [n for n in (skill_names or []) if isinstance(n, str) and n.strip()]
+    if not names:
+        return ""
+    if stage == "formulator":
+        return (
+            "\n\nThe user attached these skills to the ticket (the coder and reviewer receive "
+            f"their full text automatically): {', '.join(names)}. Where relevant, reference them "
+            "in the spec (e.g. 'follow the <skill> procedure') instead of restating their content."
+        )
+    try:
+        from src.constants import DATA_DIR
+        from services.memory.skills import SkillsManager
+        sm = SkillsManager(DATA_DIR)
+    except Exception as e:
+        logger.warning("ticket_pipeline: skills manager unavailable: %s", e)
+        return ""
+    parts = []
+    omitted = []
+    budget = _SKILLS_TOTAL_MAX_CHARS
+    for name in names:
+        try:
+            content = sm.read_skill_md(name, owner=owner)
+        except Exception:
+            content = None
+        if not content:
+            logger.info("ticket_pipeline: attached skill %r not found — skipped", name)
+            continue
+        content = content.strip()
+        limit = min(_SKILL_MAX_CHARS, budget)
+        if limit < _SKILL_MIN_CHARS:
+            logger.info("ticket_pipeline: skill context budget spent — %r omitted", name)
+            omitted.append(name)
+            continue
+        content = _clip_skill(content, limit, name)
+        budget -= len(content)
+        parts.append(f"## Skill: {name}\n{content}")
+    if not parts:
+        return ""
+    verb = ("follow their procedures while implementing"
+            if stage == "coder" else "verify the implementation adheres to them")
+    block = (
+        f"\n\n# Attached skills\nThe user attached these skills to this ticket — {verb}:\n\n"
+        + "\n\n".join(parts)
+    )
+    if omitted:
+        block += (
+            "\n\nAlso attached, but left out here for space — read them from the skill "
+            "library if the task touches them: " + ", ".join(omitted)
+        )
+    return block
+
+
 def _comments_block(snap: Dict) -> str:
     if not snap.get("comments"):
         return ""
@@ -481,6 +680,9 @@ def _build_user_message(stage: str, snap: Dict, workspace: Optional[str], feedba
             f"Workspace directory (all your file/shell work happens here): {workspace}{group_note}"
             f"{_comments_block(snap)}"
         )
+        if workspace:
+            msg += (f"\n\nWorking notes (read first, update before you finish): "
+                    f"{os.path.join(workspace, NOTES_FILENAME)}")
         if feedback:
             msg += f"\n\nThe reviewer asked for these changes — address them:\n{feedback}"
         return msg
@@ -518,15 +720,21 @@ async def _run_agent(
     owner: Optional[str], workspace: Optional[str], relevant: Set[str], disabled: Set[str],
     max_rounds: int,
     grace_task: str = "Summarize what you accomplished and what's still pending. Be concise.",
-) -> Tuple[str, Optional[Dict]]:
+) -> Tuple[str, Optional[Dict], bool]:
     """Drive stream_agent_loop to completion, collecting the final text.
 
     Mirrors TaskScheduler._run_agent_loop: same event parsing + grace-summary
     fallback so a rounds-exhausted run still yields something.
 
-    Returns ``(text, usage)`` where usage is the loop's final token metrics
-    (``{"tokens_in": int, "tokens_out": int}``) or None if no metrics event
-    arrived (the grace-summary call is not counted — no usage is reported).
+    Returns ``(text, usage, exhausted)``:
+
+    * ``usage`` — the loop's final token metrics (``tokens_in``/``tokens_out``
+      plus prompt-cache traffic and the model), or None if no metrics event
+      arrived (the grace-summary call is not counted — no usage is reported).
+    * ``exhausted`` — True when the loop stopped because it hit ``max_rounds``
+      WHILE STILL WORKING. The agent emits ``rounds_exhausted`` for exactly
+      this; ignoring it is how a coder that got cut off mid-verification was
+      still reported as "implementation complete".
     """
     from src.agent_loop import stream_agent_loop
 
@@ -537,6 +745,7 @@ async def _run_agent(
     full_text = ""
     tool_results: List[str] = []
     usage: Optional[Dict] = None
+    exhausted = False
 
     async with _model_sem:
         async for event_str in stream_agent_loop(
@@ -553,6 +762,7 @@ async def _run_agent(
             forced_tools=None,
             workspace=workspace,
             max_rounds=max_rounds,
+            max_tokens=_STAGE_MAX_TOKENS,
             workload="background",
         ):
             if event_str.startswith("data: ") and not event_str.startswith("data: [DONE]"):
@@ -562,15 +772,43 @@ async def _run_agent(
                         if data.get("thinking"):
                             continue
                         full_text += data["delta"]
+                    elif data.get("type") == "agent_step":
+                        # A new round starts. Without this the last sentence of
+                        # one round and the first of the next were concatenated
+                        # with no separator at all ("…reading the working
+                        # notes.Everything looks already implemented…"), because
+                        # the deltas are raw text chunks. One paragraph per
+                        # round is how the comment becomes readable.
+                        if full_text and not full_text.endswith("\n\n"):
+                            full_text = full_text.rstrip() + "\n\n"
                     elif data.get("type") == "tool_output":
                         ts = data.get("stdout") or data.get("output") or data.get("result") or ""
                         if isinstance(ts, str) and ts.strip():
                             tool_results.append(f"[{data.get('tool', '?')}] {ts[:500]}")
+                    elif data.get("type") == "rounds_exhausted":
+                        # The loop ran out of rounds mid-task. Nothing about
+                        # the text distinguishes this from a finished run, so
+                        # the flag is the only honest signal the caller gets.
+                        exhausted = True
                     elif data.get("type") == "metrics":
                         md = data.get("data") or {}
                         try:
                             usage = {"tokens_in": int(md.get("input_tokens") or 0),
-                                     "tokens_out": int(md.get("output_tokens") or 0)}
+                                     "tokens_out": int(md.get("output_tokens") or 0),
+                                     # Cached input is billed too — at 0.1x for
+                                     # reads and 1.25x for writes.
+                                     "cache_read": int(md.get("cache_read_input_tokens") or 0),
+                                     "cache_write": int(md.get("cache_creation_input_tokens") or 0),
+                                     "model": md.get("model") or model,
+                                     "endpoint": chat_url,
+                                     # Effort actually spent. `rounds` against
+                                     # max_rounds is the fastest read on whether
+                                     # a run was cut off or finished early.
+                                     "rounds": int(md.get("agent_rounds") or 0),
+                                     "max_rounds": max_rounds,
+                                     "tool_calls": int(md.get("tool_calls") or 0)}
+                            if TICKET_DEBUG_STATS:
+                                usage["tools"] = _tool_tally(md.get("tool_events"))
                         except (TypeError, ValueError):
                             usage = None
                 except (json.JSONDecodeError, KeyError):
@@ -602,7 +840,36 @@ async def _run_agent(
             if tool_results:
                 full_text = "\n".join(tool_results[-5:])
 
-    return full_text or "(no output)", usage
+    return full_text or "(no output)", usage, exhausted
+
+
+def _tool_tally(tool_events: Optional[List[Dict]]) -> Dict[str, int]:
+    """{tool name: call count} for a run — the debug view of where rounds went.
+
+    Only the names and counts: the raw tool_events carry every command and its
+    full output, which is far too heavy for a comment's meta column.
+    """
+    tally: Dict[str, int] = {}
+    for ev in tool_events or []:
+        if not isinstance(ev, dict):
+            continue
+        name = str(ev.get("tool") or "?")
+        tally[name] = tally.get(name, 0) + 1
+    return dict(sorted(tally.items(), key=lambda kv: (-kv[1], kv[0])))
+
+
+def _unpack_stage_result(result) -> Tuple[str, Optional[Dict], bool]:
+    """Normalise a stage result to ``(text, usage, exhausted)``.
+
+    Real runs return the 3-tuple; tests stub _run_stage with bare text or the
+    older 2-tuple, and both must keep working.
+    """
+    if isinstance(result, tuple):
+        text = result[0] if len(result) > 0 else ""
+        usage = result[1] if len(result) > 1 else None
+        exhausted = bool(result[2]) if len(result) > 2 else False
+        return text, usage, exhausted
+    return result, None, False
 
 
 # ── Small text utilities ─────────────────────────────────────────────────────
@@ -633,6 +900,37 @@ def _full(text: str) -> str:
     if len(text) > _COMMENT_MAX_CHARS:
         text = text[:_COMMENT_MAX_CHARS].rstrip() + "\n… [truncated]"
     return text
+
+
+# Spec-structure gates: a heading-ish line (markdown #s or **bold**, English or
+# German) for the Goal section and the Acceptance-criteria section the
+# formulator preamble mandates. Line-anchored so prose mentions don't count.
+_SPEC_GOAL_RE = re.compile(r"^\s{0,3}(?:#{1,6}\s*|\*{2})?\s*(?:goal|ziel)\b", re.I | re.M)
+_SPEC_AC_RE = re.compile(r"^\s{0,3}(?:#{1,6}\s*|\*{2})?\s*(?:acceptance\s+criteria|akzeptanzkriterien)\b",
+                         re.I | re.M)
+
+
+def _extract_spec(text: Optional[str]) -> Optional[str]:
+    """The structured specification inside a formulator run's output, or None.
+
+    A stage run's text is EVERY streamed delta concatenated — exploration
+    narration included. When the round cap hits mid-exploration the text ends
+    with "Let me check …" and contains no spec at all; accepting that verbatim
+    replaced the ticket description with a narrative the coder cannot
+    implement. Only text from the first Goal heading onward counts, and only
+    when an Acceptance-criteria section is present too (narration ahead of a
+    real spec is stripped as a side effect).
+    """
+    text = (text or "").strip()
+    if _looks_empty(text):
+        return None
+    m = _SPEC_GOAL_RE.search(text)
+    if not m:
+        return None
+    spec = text[m.start():].strip()
+    if len(spec) < 40 or not _SPEC_AC_RE.search(spec):
+        return None
+    return spec
 
 
 # Line-anchored so a stray "…change verdict: pass once fixed" in prose can't flip
@@ -732,6 +1030,85 @@ async def _extract_verdict(ticket_id: str, owner: Optional[str], review_text: st
     return m.group(1).upper() if m else None
 
 
+async def _spec_rescue(ticket_id: str, owner: Optional[str], narration: str,
+                       *, effort: Optional[str] = None,
+                       feedback: Optional[str] = None,
+                       out_of_steps: bool = True) -> Optional[str]:
+    """Write the final spec from the formulator's exploration notes, without tools.
+
+    Two callers share this (the tool-side twin of _extract_verdict):
+    - ``out_of_steps=True`` — rescue: the loop ended mid-exploration with no
+      structured spec in its text.
+    - ``out_of_steps=False`` — deep-think synthesis: the standard finalization
+      when a stage effort is configured. ``effort`` turns on adaptive thinking
+      + output_config.effort for Anthropic models that support it, so the
+      spec is REASONED OUT rather than dashed off; this is safe here (and not
+      in the exploration loop) because the call carries no tool history.
+
+    Returns the raw reply; the caller validates it via _extract_spec.
+    """
+    resolved = _resolve_stage("formulator", owner)
+    if not resolved:
+        return None
+    chat_url, model, headers = resolved
+    snap = _ticket_snapshot(ticket_id, owner) or {}
+    notes = (narration or "").strip()
+    # Tail-cut: the most recent findings are the most grounded ones.
+    if len(notes) > 8000:
+        notes = "[… start truncated]\n" + notes[-8000:].lstrip()
+    prompt = (
+        f"# Ticket to reformulate\n\nTitle: {snap.get('title', '')}\n\n"
+        f"Current description:\n{snap.get('description') or '(no description)'}\n\n"
+        f"You already explored the workspace for this ticket; these are your notes:\n{notes}\n\n"
+    )
+    if feedback:
+        prompt += ("The Reviewer rejected the previous specification — fix exactly these "
+                   f"problems:\n{feedback}\n\n")
+    if out_of_steps:
+        prompt += (
+            "You ran out of steps before writing the final specification. Write it NOW from these "
+            "notes, in exactly the required structure (## Goal / ## Context / ## Steps / "
+            "## Acceptance criteria / ## Out of scope). State only facts your notes verify. "
+            "Output only the specification."
+        )
+    else:
+        prompt += (
+            "Now write the FINAL specification from these notes, in exactly the required "
+            "structure (## Goal / ## Context / ## Steps / ## Acceptance criteria / "
+            "## Out of scope). Think it through carefully before writing: resolve ambiguities "
+            "conservatively, make every acceptance criterion objectively verifiable, order the "
+            "steps so each builds on the previous one, and carry over every file path, symbol "
+            "name, command and fact the coder will need — the coder is a SMALLER model, has no "
+            "web access, and sees ONLY your specification. State only facts your notes verify. "
+            "Output only the specification."
+        )
+    try:
+        # The formulator's OWN model must write the spec — task_llm_call_async
+        # would rank a configured Background-Tasks endpoint (often a small
+        # utility model) above it. Pin the stage endpoint first and keep the
+        # task chain only as an outage fallback.
+        from src.task_endpoint import resolve_task_candidates
+        from src.interactive_gate import wait_for_interactive_quiet
+        from src.llm_core import llm_call_async_with_fallback
+        candidates = [(chat_url, model, headers or {})] + resolve_task_candidates(
+            fallback_url=chat_url, fallback_model=model, fallback_headers=headers,
+            owner=owner or None,
+        )
+        await wait_for_interactive_quiet("ticket spec synthesis")
+        return await llm_call_async_with_fallback(
+            candidates,
+            messages=[{"role": "system", "content": CORE_PREAMBLE["formulator"]},
+                      {"role": "user", "content": prompt}],
+            # Deep thinking at xhigh can legitimately run for minutes.
+            timeout=300 if effort else 120,
+            effort=effort or None,
+            workload="background",
+        )
+    except Exception as e:
+        logger.warning("ticket_pipeline: spec rescue failed: %s", e)
+        return None
+
+
 # ── Stage resolution ─────────────────────────────────────────────────────────
 def _resolve_stage(stage: str, owner: Optional[str]) -> Optional[Tuple[str, str, Dict]]:
     """(chat_url, model, headers) for a stage's configured model, or None."""
@@ -787,10 +1164,90 @@ def _create_child_ticket(owner: Optional[str], title: str,
         db.close()
 
 
+# ── Code knowledge graph ─────────────────────────────────────────────────────
+GRAPH_DIR = "graphify-out"
+GRAPH_BUILD_TIMEOUT_S = 180.0
+# One build at a time per workspace: two tickets in the same group would
+# otherwise race, writing the same graphify-out/ files concurrently.
+_graph_locks: Dict[str, asyncio.Lock] = {}
+
+
+def _ticket_workspace(owner: Optional[str], group: Optional[str]) -> Optional[str]:
+    """The folder a ticket's agents work in — the coder workspace, narrowed to
+    the group's project subfolder when the ticket is grouped.
+
+    Non-raising twin of the resolution in _run_stage, for callers (like the
+    post-coder graph refresh) that only want the path.
+    """
+    from src.tool_execution import vet_workspace
+    base = vet_workspace(_coder_workspace())
+    if base and group:
+        return _group_workspace(base, owner, group)
+    return base
+
+
+async def _ensure_code_graph(workspace: Optional[str], *, rebuild: bool = False) -> bool:
+    """Build/refresh the graphify graph for ``workspace``. Never raises.
+
+    Deterministic on purpose: whether a graph exists is a fact the harness can
+    check for free, so it does not belong in a prompt. Asking the model to run
+    `graphify update .` costs rounds it should be spending on the ticket, and
+    it may simply not bother — the same reason column transitions are the
+    harness's job and not the agent's.
+
+    Returns True if a usable graph is present afterwards. A missing binary,
+    timeout or non-zero exit is logged and swallowed: the graph is an
+    accelerator, and the agent still has grep if it is absent.
+    """
+    if not workspace or not os.path.isdir(workspace):
+        return False
+    graph_json = os.path.join(workspace, GRAPH_DIR, "graph.json")
+    if os.path.exists(graph_json) and not rebuild:
+        return True
+    import shutil
+    binary = shutil.which("graphify")
+    if not binary:
+        logger.info("ticket_pipeline: graphify not installed — skipping code graph for %s", workspace)
+        return False
+
+    lock = _graph_locks.setdefault(workspace, asyncio.Lock())
+    async with lock:
+        # Another ticket may have built it while we waited for the lock.
+        if os.path.exists(graph_json) and not rebuild:
+            return True
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                binary, "update", ".",
+                cwd=workspace,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+            try:
+                out, _ = await asyncio.wait_for(proc.communicate(), timeout=GRAPH_BUILD_TIMEOUT_S)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+                logger.warning("ticket_pipeline: code graph build timed out after %.0fs in %s",
+                               GRAPH_BUILD_TIMEOUT_S, workspace)
+                return os.path.exists(graph_json)
+            if proc.returncode != 0:
+                logger.warning("ticket_pipeline: graphify update failed (rc=%s) in %s: %s",
+                               proc.returncode, workspace, (out or b"")[-400:].decode(errors="replace"))
+                return os.path.exists(graph_json)
+            logger.info("ticket_pipeline: code graph %s for %s",
+                        "refreshed" if rebuild else "built", workspace)
+        except Exception:
+            logger.exception("ticket_pipeline: code graph build errored in %s", workspace)
+            return os.path.exists(graph_json)
+    return os.path.exists(graph_json)
+
+
 # ── The stages ───────────────────────────────────────────────────────────────
 async def _run_stage(stage: str, ticket_id: str, owner: Optional[str],
-                     feedback: Optional[str] = None) -> Tuple[str, Optional[Dict]]:
-    """Run one stage's agent. Returns (text, token usage). Caller handles routing.
+                     feedback: Optional[str] = None) -> Tuple[str, Optional[Dict], bool]:
+    """Run one stage's agent. Returns (text, token usage, hit-round-cap).
+
+    Caller handles routing.
 
     Raises RuntimeError('__disabled__') / RuntimeError('__misconfig__:<msg>') for
     the caller to park/skip gracefully.
@@ -823,8 +1280,13 @@ async def _run_stage(stage: str, ticket_id: str, owner: Optional[str],
     if stage in ("coder", "reviewer") and not workspace:
         raise RuntimeError("__misconfig__:The Coder workspace directory is not set or is invalid.")
 
+    # First contact with a project folder builds the graph, so the agent opens
+    # its run with a map instead of spending rounds discovering the layout.
+    await _ensure_code_graph(workspace)
+
     system = CORE_PREAMBLE[stage] + ("\n\n" + cfg["system_prompt"].strip() if cfg.get("system_prompt") else "")
     user = _build_user_message(stage, snap, workspace, feedback)
+    user += _skills_context(stage, snap.get("skills") or [], owner)
     relevant, disabled = _compute_tools(stage)
 
     # Settings override for the round cap (0/empty = stage default).
@@ -852,6 +1314,7 @@ async def _drive(ticket_id: str, owner: Optional[str]) -> None:
     stage = state.get("stage") or "formulator"
     feedback = state.get("feedback")
     coder_empty_runs = 0
+    coder_cap_runs = 0
 
     while stage:
         _update_state(ticket_id, owner, status="running", stage=stage)
@@ -879,8 +1342,9 @@ async def _drive(ticket_id: str, owner: Optional[str]) -> None:
                 return
             raise
 
-        # Tests may stub _run_stage with bare text; real runs return (text, usage).
-        text, usage = result if isinstance(result, tuple) else (result, None)
+        # Tests may stub _run_stage with bare text or a 2-tuple; real runs
+        # return (text, usage, exhausted).
+        text, usage, exhausted = _unpack_stage_result(result)
         # Count every run against the ticket total — including empty/failed ones,
         # whose input tokens were billed all the same.
         _add_tokens(ticket_id, owner, usage)
@@ -888,15 +1352,35 @@ async def _drive(ticket_id: str, owner: Optional[str]) -> None:
 
         # Stage succeeded — route by stage.
         if stage == "formulator":
-            spec = text.strip()
-            # Only replace the description with a plausible spec — a canned
-            # empty-response marker or a few stray words must not destroy the
-            # original ticket text (it is the coder's ONLY task source).
-            if not _looks_empty(spec) and len(spec) >= 40:
+            # Only a STRUCTURED spec may replace the description (it is the
+            # coder's ONLY task source). The run's text is all streamed deltas
+            # concatenated — when the round cap hit mid-exploration, that text
+            # is narration ending in "Let me check …" with no spec in it, and
+            # it used to be handed to the coder verbatim.
+            spec = None
+            synthesis_tried = False
+            effort = _stage_effort("formulator")
+            if effort and not _looks_empty(text):
+                # Deep-think synthesis (default xhigh): the exploration loop
+                # ran with tools and therefore thinking-off; the final spec
+                # is written in ONE tool-less call with adaptive thinking at
+                # the configured effort, where extended reasoning is safe.
+                synthesis_tried = True
+                spec = _extract_spec(await _spec_rescue(
+                    ticket_id, owner, text,
+                    effort=effort, feedback=feedback, out_of_steps=exhausted))
+            if spec is None:
+                spec = _extract_spec(text)
+            if spec is None and not synthesis_tried and not _looks_empty(text):
+                # Rescue: the run ended mid-exploration with no spec at all.
+                spec = _extract_spec(await _spec_rescue(ticket_id, owner, text))
+            if spec:
                 _set_description(ticket_id, owner, spec, name)
                 _post_comment(ticket_id, name, "✎ Ticket reformulated (core task unchanged). → Ready\n" + _full(spec), meta=meta)
             else:
-                _post_comment(ticket_id, name, "⚠️ The Formulator returned no usable spec — keeping the original description. → Ready", meta=meta)
+                _post_comment(ticket_id, name,
+                              "⚠️ The Formulator produced no structured spec (## Goal / ## Acceptance "
+                              "criteria) — keeping the original description. → Ready", meta=meta)
             _move(ticket_id, owner, "Ready", name)
             feedback = None
             _update_state(ticket_id, owner, feedback=None)
@@ -927,6 +1411,37 @@ async def _drive(ticket_id: str, owner: Optional[str]) -> None:
                 _update_state(ticket_id, owner, status="error", stage=None)
                 return
             coder_empty_runs = 0
+            # Running out of rounds is NOT completion. The loop stops wherever
+            # it happened to be — mid-install, mid-verification — and the text
+            # it leaves behind reads like ordinary progress narration, which is
+            # exactly how a cut-off run used to be announced as "complete" and
+            # auto-advanced to Done. Hand the coder its own transcript and let
+            # it finish; park the ticket if it still can't.
+            if exhausted:
+                coder_cap_runs += 1
+                if coder_cap_runs <= CODER_CAP_CONTINUATIONS:
+                    _post_comment(ticket_id, name,
+                                  f"⏳ The Coder hit its step limit mid-task — the work is NOT finished. "
+                                  f"Continuing where it left off (attempt {coder_cap_runs}/{CODER_CAP_CONTINUATIONS}).\n"
+                                  + _full(text), meta=meta)
+                    feedback = _CONTINUE_FEEDBACK + "\n\n" + _short(text, max_lines=20, max_chars=2000)
+                    _update_state(ticket_id, owner, feedback=feedback)
+                    continue  # stage stays "coder"
+                _post_comment(ticket_id, name,
+                              f"⚠️ The Coder ran out of steps {coder_cap_runs} times — the implementation is "
+                              "incomplete and was NOT handed to the Reviewer. The ticket stays in Working with "
+                              "whatever landed in the workspace so far. Raise the round cap "
+                              "(Settings → Ticket AI Agents → Coder → max_rounds), narrow the ticket, then "
+                              "re-assign to AI.\n" + _full(text), meta=meta)
+                _update_state(ticket_id, owner, status="error", stage=None)
+                return
+            coder_cap_runs = 0
+            # The coder just changed the code, so the graph is now stale. Refresh
+            # it here rather than asking the agent to: the reviewer and the next
+            # coder run both start from an accurate map, at zero round cost.
+            await _ensure_code_graph(
+                _ticket_workspace(owner, (_ticket_snapshot(ticket_id, owner) or {}).get("group")),
+                rebuild=True)
             _post_comment(ticket_id, name, "🛠️ Implementation in the workspace complete. → Reviewable\n" + _full(text), meta=meta)
             _move(ticket_id, owner, "Reviewable", name)
             feedback = None
@@ -967,6 +1482,18 @@ async def _drive(ticket_id: str, owner: Optional[str]) -> None:
                               f"➕ Extra idea → new ticket in New (assign it to the AI manually to run it): {extra}")
 
             if verdict == "PASS":
+                # A reviewer that ran out of rounds never finished looking, so
+                # its PASS is an artefact of the cap, not a judgement. Park it
+                # in Reviewable for a human rather than auto-closing the ticket.
+                if exhausted:
+                    _post_comment(ticket_id, name,
+                                  "⚠️ The Reviewer ran out of steps before finishing its review — its PASS is "
+                                  "not trustworthy, so the ticket stays in Reviewable. Raise the round cap "
+                                  "(Settings → Ticket AI Agents → Reviewer → max_rounds) or review by hand.\n"
+                                  + _full(text), meta=meta)
+                    _update_state(ticket_id, owner, status="error", stage=None)
+                    stage = None
+                    continue
                 _post_comment(ticket_id, name, "✅ Review passed – specification met. → Done\n" + _full(text), meta=meta)
                 _move(ticket_id, owner, "Done", name)
                 _update_state(ticket_id, owner, status="done", stage=None)

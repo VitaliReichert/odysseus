@@ -1172,6 +1172,54 @@ def _migrate_add_ticket_parent_id_column():
             pass
 
 
+def _migrate_add_ticket_skills_column():
+    """Add skills column to tickets if it doesn't exist (per-ticket skill attachment)."""
+    import sqlite3
+    db_path = DATABASE_URL.replace("sqlite:///", "")
+    if not os.path.exists(db_path):
+        return
+    conn = None
+    try:
+        conn = sqlite3.connect(db_path)
+        cursor = conn.execute("PRAGMA table_info(tickets)")
+        columns = [row[1] for row in cursor.fetchall()]
+        if columns and "skills" not in columns:
+            conn.execute("ALTER TABLE tickets ADD COLUMN skills TEXT")
+            conn.commit()
+            logging.getLogger(__name__).info("Migrated: added 'skills' column to tickets")
+    except Exception as e:
+        logging.getLogger(__name__).warning(f"ticket skills migration failed: {e}")
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _migrate_add_group_skills_column():
+    """Add skills column to ticket_groups if it doesn't exist (group default skills)."""
+    import sqlite3
+    db_path = DATABASE_URL.replace("sqlite:///", "")
+    if not os.path.exists(db_path):
+        return
+    conn = None
+    try:
+        conn = sqlite3.connect(db_path)
+        cursor = conn.execute("PRAGMA table_info(ticket_groups)")
+        columns = [row[1] for row in cursor.fetchall()]
+        if columns and "skills" not in columns:
+            conn.execute("ALTER TABLE ticket_groups ADD COLUMN skills TEXT")
+            conn.commit()
+            logging.getLogger(__name__).info("Migrated: added 'skills' column to ticket_groups")
+    except Exception as e:
+        logging.getLogger(__name__).warning(f"group skills migration failed: {e}")
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 def _migrate_add_provider_auth_expires_at_column():
     """Add expires_at to provider_auth_sessions (Claude subscription OAuth)."""
     import sqlite3
@@ -1889,6 +1937,10 @@ class Ticket(TimestampMixin, Base):
     # NOT an FK — deleting a group keeps its tickets, they just become ungrouped).
     # A group scopes the AI pipeline to the group's workspace subfolder.
     group_name  = Column(String, nullable=True, index=True)
+    # JSON string list of skill names (Brain → Skills) attached to this ticket.
+    # Soft references like labels — a deleted skill is silently skipped. The AI
+    # pipeline injects the SKILL.md content into the coder/reviewer context.
+    skills      = Column(Text, nullable=True)
 
 
 class TicketGroup(TimestampMixin, Base):
@@ -1906,6 +1958,9 @@ class TicketGroup(TimestampMixin, Base):
     folder      = Column(String, nullable=True)               # workspace-relative subfolder ("" = whole workspace)
     color       = Column(String, nullable=True)               # chip color in the board UI
     description = Column(Text, nullable=True)
+    # JSON string list of DEFAULT skill names for every ticket in this group —
+    # merged with each ticket's own skills when the AI pipeline runs.
+    skills      = Column(Text, nullable=True)
 
 
 class TicketComment(TimestampMixin, Base):
@@ -2180,6 +2235,8 @@ def init_db():
     _migrate_backfill_task_folders()
     _migrate_add_pipeline_state_column()
     _migrate_add_ticket_parent_id_column()
+    _migrate_add_ticket_skills_column()
+    _migrate_add_group_skills_column()
     _migrate_add_ticket_group_column()
     _migrate_add_ticket_comment_meta_column()
 

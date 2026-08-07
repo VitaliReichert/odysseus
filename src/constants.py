@@ -82,6 +82,14 @@ MAX_DIFF_LINES = 400            # cap for edit_file unified-diff display
 # page / command dump keeps getting re-billed until the run ends. 0 disables.
 AGENT_HISTORY_COMPACT_CHARS = int(os.getenv("ODYSSEUS_AGENT_HISTORY_COMPACT_CHARS") or 160_000)
 
+# Verbose per-stage stats on ticket-AI comments: which tools the stage agent
+# called and how often, on top of the rounds/tokens/cost badge that is always
+# shown. Off by default — it is debugging detail, not something you want on
+# every ticket. Read once at import, so a change needs a restart.
+TICKET_DEBUG_STATS = (os.getenv("ODYSSEUS_TICKET_DEBUG_STATS") or "").strip().lower() in (
+    "1", "true", "yes", "on",
+)
+
 # web_fetch response-size policy (#3812). MAX_OUTPUT_CHARS above only trims
 # what the agent SEES; these caps bound what the server downloads, parses,
 # and writes to the content cache. The soft cap is the default download

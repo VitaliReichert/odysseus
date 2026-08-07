@@ -29,6 +29,10 @@ from src.llm_core import _anthropic_rejects_temperature, _build_anthropic_payloa
         "anthropic/claude-opus-4-7",  # tolerate a provider-prefixed id
         "claude-opus-4-10",  # future minor still >= 4.7
         "claude-opus-5-0",  # future major
+        "claude-opus-5",  # major-only 5th-gen id — no minor to match, gated by major
+        "claude-opus-5-20260801",  # dated major-only snapshot
+        "claude-haiku-5",  # 5th-gen haiku — omitting is the safe direction
+        "claude-sonnet-5",
     ],
 )
 def test_opus_47_plus_rejects_temperature(model):

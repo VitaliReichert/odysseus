@@ -56,9 +56,14 @@ DEFAULT_SETTINGS = {
     # max_rounds: per-stage agent-loop round cap; 0 = use the stage default
     # (_STAGE_MAX_ROUNDS in src/ticket_pipeline.py). The main token lever.
     "ticket_agents": {
+        # effort: reasoning effort for the stage's deep-think spec-synthesis
+        # call ("low"|"medium"|"high"|"xhigh"|"max", "off" to disable, "" =
+        # stage default — currently xhigh for the formulator only). Applies
+        # to Anthropic models that support adaptive thinking; others just get
+        # the extra synthesis pass.
         "formulator": {"enabled": False, "name": "Formulator",
                        "system_prompt": "", "endpoint_id": "", "model": "",
-                       "max_rounds": 0},
+                       "max_rounds": 0, "effort": ""},
         "coder":      {"enabled": False, "name": "Coder",
                        "system_prompt": "", "endpoint_id": "", "model": "",
                        "workspace": "", "max_rounds": 0},

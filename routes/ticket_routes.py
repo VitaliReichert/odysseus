@@ -40,6 +40,7 @@ class TicketCreate(BaseModel):
     priority: Optional[str] = None
     assignee: Optional[str] = None
     labels: Optional[list] = None
+    skills: Optional[list] = None           # skill names (Brain → Skills) for the AI pipeline
     source: str = "user"
     session_id: Optional[str] = None
     parent_id: Optional[str] = None         # ticket this one originated from
@@ -53,6 +54,7 @@ class TicketUpdate(BaseModel):
     priority: Optional[str] = None
     assignee: Optional[str] = None
     labels: Optional[list] = None
+    skills: Optional[list] = None           # skill names; [] clears the attachment
     agent_session_id: Optional[str] = None
     parent_id: Optional[str] = None         # set to "" to unlink
     group: Optional[str] = None             # group name; set to "" to ungroup
@@ -63,6 +65,7 @@ class GroupCreate(BaseModel):
     folder: Optional[str] = None            # workspace-relative subfolder; defaults to a slug of the name
     color: Optional[str] = None
     description: Optional[str] = None
+    skills: Optional[list] = None           # default skills for every ticket in the group
 
 
 class GroupUpdate(BaseModel):
@@ -70,6 +73,7 @@ class GroupUpdate(BaseModel):
     folder: Optional[str] = None            # set to "" for "whole workspace"
     color: Optional[str] = None
     description: Optional[str] = None
+    skills: Optional[list] = None           # default skills; [] clears them
 
 
 class MoveRequest(BaseModel):
@@ -200,17 +204,45 @@ def _ensure_group(db, owner: Optional[str], name: str,
 
 
 def _group_to_dict(g: TicketGroup, ticket_count: Optional[int] = None) -> Dict[str, Any]:
+    skills = None
+    if getattr(g, "skills", None):
+        try:
+            skills = json.loads(g.skills)
+        except (json.JSONDecodeError, TypeError):
+            skills = None
     d = {
         "id": g.id,
         "name": g.name,
         "folder": g.folder or "",
         "color": g.color,
         "description": g.description,
+        "skills": skills,
         "created_at": g.created_at.isoformat() + "Z" if g.created_at else None,
     }
     if ticket_count is not None:
         d["ticket_count"] = ticket_count
     return d
+
+
+def _clean_skill_list(value) -> list:
+    """Sanitize a client-sent skills list: strings only, trimmed, deduped, capped.
+
+    Skill names are soft references (like labels) — existence is NOT enforced
+    here, because a skill can be deleted after assignment and the pipeline
+    skips missing ones gracefully.
+    """
+    out, seen = [], set()
+    for item in (value or []):
+        if not isinstance(item, str):
+            continue
+        name = item.strip()
+        if not name or name.lower() in seen:
+            continue
+        seen.add(name.lower())
+        out.append(name[:200])
+        if len(out) >= 20:
+            break
+    return out
 
 
 def _ticket_to_dict(t: Ticket, comment_count: Optional[int] = None) -> Dict[str, Any]:
@@ -220,6 +252,12 @@ def _ticket_to_dict(t: Ticket, comment_count: Optional[int] = None) -> Dict[str,
             labels = json.loads(t.labels)
         except (json.JSONDecodeError, TypeError):
             labels = None
+    skills = None
+    if getattr(t, "skills", None):
+        try:
+            skills = json.loads(t.skills)
+        except (json.JSONDecodeError, TypeError):
+            skills = None
     pipeline_state = None
     raw_state = getattr(t, "pipeline_state", None)
     if raw_state:
@@ -237,6 +275,7 @@ def _ticket_to_dict(t: Ticket, comment_count: Optional[int] = None) -> Dict[str,
         "priority": t.priority,
         "assignee": t.assignee,
         "labels": labels,
+        "skills": skills,
         "source": t.source,
         "session_id": t.session_id,
         "group": getattr(t, "group_name", None),
@@ -396,6 +435,7 @@ def setup_ticket_routes(task_scheduler=None, upload_handler=None):
                 priority=body.priority,
                 assignee=body.assignee,
                 labels=json.dumps(body.labels) if body.labels is not None else None,
+                skills=json.dumps(_clean_skill_list(body.skills)) if body.skills else None,
                 source=body.source or "user",
                 session_id=body.session_id,
                 parent_id=parent.id if parent else None,
@@ -474,6 +514,9 @@ def setup_ticket_routes(task_scheduler=None, upload_handler=None):
                               color=body.color, description=body.description)
             if not g:
                 raise HTTPException(400, "Invalid group name")
+            if body.skills:
+                cleaned = _clean_skill_list(body.skills)
+                g.skills = json.dumps(cleaned) if cleaned else None
             db.commit()
             db.refresh(g)
             return _group_to_dict(g, ticket_count=0)
@@ -516,6 +559,9 @@ def setup_ticket_routes(task_scheduler=None, upload_handler=None):
                 g.color = body.color or None
             if body.description is not None:
                 g.description = body.description or None
+            if body.skills is not None:
+                cleaned = _clean_skill_list(body.skills)
+                g.skills = json.dumps(cleaned) if cleaned else None
             db.commit()
             db.refresh(g)
             return _group_to_dict(g)
@@ -603,6 +649,13 @@ def setup_ticket_routes(task_scheduler=None, upload_handler=None):
                 t.assignee = body.assignee
             if body.labels is not None:
                 t.labels = json.dumps(body.labels)
+            if body.skills is not None:
+                cleaned = _clean_skill_list(body.skills)
+                new_val = json.dumps(cleaned) if cleaned else None
+                if new_val != getattr(t, "skills", None):
+                    _log_event(db, t.id, "edited", user, field="skills",
+                               to_value=", ".join(cleaned) if cleaned else None)
+                    t.skills = new_val
             if body.group is not None:
                 new_group = body.group.strip()
                 old_group = getattr(t, "group_name", None) or ""

@@ -16,6 +16,9 @@
 import * as Modals from './modalManager.js';
 import { makeWindowDraggable } from './windowDrag.js';
 import { mdToHtml } from './markdown.js';
+import { registerMenuDismiss, bindMenuDismiss, dismissOrRemove } from './escMenuStack.js';
+// Reuse the chat's pricing table rather than keeping a second one in sync.
+import { getModelCost, isCostTrackedEndpoint } from './chatRenderer.js';
 
 const API_BASE = window.location.origin;
 const STATUSES = ['New', 'Ready', 'Working', 'Reviewable', 'Done'];
@@ -35,6 +38,10 @@ let _aiPollTimer = null;
 let _detailSig = null;      // signature of the currently-rendered detail (skip no-op re-renders)
 let _livePollTimer = null;  // board-wide live poll (runs while the panel is open)
 let _boardSig = null;       // signature of the last-rendered board (skip no-op repaints)
+// Installed-skill catalog for the ticket picker. Module-level because every
+// attach re-renders the detail dialog: a per-render fetch would blank the
+// dropdown for a beat each time a chip is added.
+let _skillCatalog = null;   // [{ name, hint }] once loaded, else null
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -184,6 +191,20 @@ async function _createGroup(payload) {
   return data;
 }
 
+async function _updateGroup(groupId, patch) {
+  const res = await fetch(`${API_BASE}/api/tickets/groups/${groupId}`, {
+    method: 'PUT', credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(patch),
+  });
+  let data = {};
+  try { data = await res.json(); } catch (e) { /* empty body */ }
+  if (!res.ok) throw new Error(data.detail || data.error || ('HTTP ' + res.status));
+  return data;
+}
+// NOTE: _groupByName already exists further down (group filter section) —
+// this file is an ES MODULE (app.js imports it), where a duplicate top-level
+// declaration is a SyntaxError that kills the entire app at boot.
+
 // ---------------------------------------------------------------------------
 // Styles (injected once; token-driven so themes apply automatically)
 // ---------------------------------------------------------------------------
@@ -281,11 +302,56 @@ function _injectStyles() {
   .board-input, .board-textarea, .board-select { width: 100%; box-sizing: border-box; font-family: inherit; font-size: 13px; padding: 7px 9px;
                  border-radius: 6px; border: 1px solid var(--border); background: var(--input-bg, var(--panel)); color: var(--fg); }
   .board-textarea { resize: vertical; min-height: 84px; }
+  /* Skill picker — a search field over a real dropdown, wearing the same
+     chrome as the other in-app menus. Positioned absolutely rather than
+     fixed: the 1.25x UI scale uses the CSS zoom property, which skews the
+     viewport coordinates a fixed popup would need. */
+  .bd-skill-combo { position: relative; flex: 1; min-width: 0; }
+  .bd-skill-combo .board-input { padding-right: 28px; }
+  .bd-skill-caret { position: absolute; right: 6px; top: 50%; transform: translateY(-50%);
+                 display: flex; align-items: center; justify-content: center; width: 20px; height: 20px;
+                 padding: 0; border: none; border-radius: 4px; background: none; color: var(--fg);
+                 opacity: 0.45; cursor: pointer; }
+  .bd-skill-caret:hover { opacity: 0.9; background: color-mix(in srgb, var(--fg) 10%, transparent); }
+  .bd-skill-menu { position: absolute; top: calc(100% + 4px); left: 0; right: 0; z-index: 50;
+                 max-height: 220px; overflow-y: auto; padding: 4px; background: var(--panel, var(--bg));
+                 border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 6px 20px rgba(0,0,0,0.22); }
+  .bd-skill-menu[hidden] { display: none; }
+  /* Inline variant: the list is part of the layout instead of an overlay that
+     hangs off the input. A dedicated manager window can then show a screenful
+     of skills at once, and nothing gets clipped by the dialog's edge. */
+  .bd-skill-combo.bd-skill-inline { display: flex; flex-direction: column; gap: 6px; flex: 1; min-height: 0; }
+  .bd-skill-menu.bd-skill-menu-inline { position: static; max-height: none; flex: 1; min-height: 0;
+                 box-shadow: none; background: color-mix(in srgb, var(--fg) 3%, transparent); }
+  .bd-skill-opt { display: flex; flex-direction: column; gap: 1px; padding: 5px 8px; border-radius: 5px; cursor: pointer; }
+  .bd-skill-opt:hover, .bd-skill-opt.active { background: color-mix(in srgb, var(--fg) 10%, transparent); }
+  .bd-skill-opt-name { font-size: 12.5px; }
+  .bd-skill-opt-hint { font-size: 10.5px; opacity: 0.55; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .bd-skill-menu-empty { padding: 7px 8px; font-size: 12px; opacity: 0.5; }
   .board-row { display: flex; gap: 10px; } .board-row > * { flex: 1; }
   .board-section-title { font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; opacity: 0.6; margin-top: 4px; border-top: 1px solid var(--border); padding-top: 10px; }
   .board-comment { border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; background: color-mix(in srgb, var(--fg) 2%, transparent); }
   .board-comment-head { display: flex; align-items: center; gap: 6px; font-size: 11px; opacity: 0.7; margin-bottom: 3px; }
   .board-comment-author { font-weight: 600; opacity: 0.9; }
+  /* Stage stats sit on their OWN row. In the head they had to fight the author,
+     timestamp and delete button for width, and a squeezed flex row broke the
+     values mid-number ("59/" above "100"). */
+  .board-comment-stats { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin: 0 0 6px; }
+  .board-stat { font-size: 10px; line-height: 1.6; white-space: nowrap; padding: 0 6px; border-radius: 9px;
+                font-variant-numeric: tabular-nums; opacity: 0.75;
+                border: 1px solid color-mix(in srgb, var(--fg) 12%, transparent);
+                background: color-mix(in srgb, var(--fg) 4%, transparent); }
+  /* The money figure is what the eye goes looking for — let it read as a value. */
+  .board-stat--cost { opacity: 0.95; font-weight: 600;
+                      color: var(--accent, #8b5cf6);
+                      border-color: color-mix(in srgb, var(--accent, #8b5cf6) 35%, transparent);
+                      background: color-mix(in srgb, var(--accent, #8b5cf6) 10%, transparent); }
+  /* Round budget exhausted — the run was cut off, not finished. */
+  .board-stat--capped { color: var(--red); opacity: 1;
+                        border-color: color-mix(in srgb, var(--red) 40%, transparent);
+                        background: color-mix(in srgb, var(--red) 10%, transparent); }
+  .board-comment-tools { flex-basis: 100%; font-size: 10px; opacity: 0.45; line-height: 1.5;
+                         word-break: break-word; }
   .board-comment-body { font-size: 13px; white-space: pre-wrap; word-break: break-word; }
   /* rendered markdown (comments + description) */
   .board-md { font-size: 13px; line-height: 1.5; word-break: break-word; white-space: normal; }
@@ -344,6 +410,27 @@ function _injectStyles() {
   .board-folder-chip.used { opacity: 0.45; }
   .board-folder-chip.selected { border-color: var(--accent, #8b5cf6); color: var(--accent, #8b5cf6);
                                 background: color-mix(in srgb, var(--accent, #8b5cf6) 10%, transparent); }
+  /* "Groups" toolbar menu — pick a group to manage its default skills */
+  .board-groups-menu { position: fixed; z-index: 10000; min-width: 210px; max-width: 320px;
+                       max-height: 300px; overflow-y: auto; padding: 5px;
+                       background: var(--bg-elev, var(--bg)); color: var(--fg);
+                       border: 1px solid color-mix(in srgb, var(--fg) 18%, transparent);
+                       border-radius: 8px; box-shadow: 0 10px 28px rgba(0,0,0,.32); }
+  .board-groups-opt { display: flex; align-items: center; gap: 8px; padding: 6px 8px;
+                      border-radius: 6px; cursor: pointer; font-size: 12.5px; }
+  .board-groups-opt:hover { background: color-mix(in srgb, var(--fg) 10%, transparent); }
+  .board-groups-opt .board-chip-group { margin: 0; }
+  .board-groups-count { margin-left: auto; font-size: 11px; opacity: 0.6; white-space: nowrap; }
+  .board-groups-empty { padding: 8px; font-size: 12px; opacity: 0.55; line-height: 1.45; }
+  /* Group-skills window. Sized to actually show the catalog (the 440px "New
+     group" box was too cramped to read a skill name plus its hint), and it
+     drags/resizes like every other window, so these are defaults, not limits. */
+  .board-gskills-content { width: min(620px, 94vw); height: min(560px, 84vh);
+                           display: flex; flex-direction: column; }
+  .board-gskills-body { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 12px; padding: 4px 2px; }
+  .board-gskills-chips { display: flex; flex-wrap: wrap; gap: 6px; max-height: 92px; overflow-y: auto; }
+  .board-gskills-field { flex: 1; min-height: 0; }
+  .board-gskills-picker { flex: 1; min-height: 0; display: flex; }
   `;
   const style = document.createElement('style');
   style.id = 'board-styles';
@@ -404,6 +491,8 @@ export function openPanel() {
         <button class="board-btn primary" id="board-new-btn">+ New ticket</button>
         <select class="board-select" id="board-group-filter" title="Filter by group"
                 style="width:auto;min-width:130px;font-size:12px;padding:5px 8px;"></select>
+        <button class="board-btn" id="board-groups-btn"
+                title="Group defaults — pick a group to manage the skills all its tickets inherit">🧠 Groups</button>
       </div>
       <div class="board-columns" id="board-columns"></div>
     </div>`;
@@ -431,6 +520,8 @@ export function openPanel() {
     _groupFilter = v === '__all__' ? null : v;
     _renderBoard();
   });
+  const groupsBtn = document.getElementById('board-groups-btn');
+  groupsBtn.addEventListener('click', () => _toggleGroupsMenu(groupsBtn));
   // Double-click the header (title bar) to toggle fullscreen — a familiar
   // desktop gesture and the discoverable counterpart to the top-edge drag.
   header.addEventListener('dblclick', (e) => {
@@ -460,6 +551,7 @@ function _forceClose() {
   document.removeEventListener('keydown', _onKeydown);
   document.getElementById('tool-board-btn')?.classList.remove('active');
   document.getElementById('rail-board')?.classList.remove('active');
+  _closeGroupsMenu();   // lives on <body>, so it would outlive the board window
   _closeDetail();
   const m = document.getElementById(MODAL_ID);
   if (m) m.remove();
@@ -674,6 +766,11 @@ function _detailSignature(t) {
     ti: t.title || '', de: t.description || '',
     n: comments.length, lc: last ? (last.id || last.created_at || '') : '',
     ps: ps ? [ps.status || '', ps.stage || ''] : null,
+    // Both halves of the skill chip row: the ticket's own skills and the
+    // defaults it inherits from its group. Without these, attaching a skill
+    // left the signature untouched and _reloadDetail() short-circuited — the
+    // chip only appeared after closing and reopening the dialog.
+    sk: [t.skills || [], (_groupByName(t.group) || {}).skills || []],
     lk: [t.parent ? t.parent.id : '',
          (t.children || []).map(c => c.id + (c.status || '')).join(',')],
   });
@@ -1045,17 +1142,244 @@ function _openNewGroupDialog(cbs) {
   }).catch(() => { /* suggestions are optional */ });
 }
 
+// ---------------------------------------------------------------------------
+// Groups menu → per-group default skills
+// ---------------------------------------------------------------------------
+
+function _groupById(id) {
+  return _groups.find(g => g.id === id) || null;
+}
+
+const GROUPS_MENU_ID = 'board-groups-menu';
+
+// dismissOrRemove, not remove(): the menu's teardown also releases its entry
+// on the shared Escape stack, which a raw node removal would strand.
+function _closeGroupsMenu() {
+  dismissOrRemove(document.getElementById(GROUPS_MENU_ID));
+}
+
+// Toolbar "Groups" button: lists every group; picking one opens its skills
+// popup. A plain <select> can't do this — filtering and managing are different
+// actions, so the filter select stays as it is.
+function _toggleGroupsMenu(anchor) {
+  if (document.getElementById(GROUPS_MENU_ID)) { _closeGroupsMenu(); return; }
+  const menu = document.createElement('div');
+  menu.className = 'board-groups-menu';
+  menu.id = GROUPS_MENU_ID;
+  menu.innerHTML = _groups.length
+    ? _groups.map(g => {
+        const n = (g.skills || []).length;
+        return `<div class="board-groups-opt" data-group-id="${_esc(g.id)}"`
+          + ` title="Manage the default skills of “${_esc(g.name)}”">`
+          + _groupChipHtml(g.name)
+          + `<span class="board-groups-count">${n ? `🧠 ${n}` : 'no skills'}</span></div>`;
+      }).join('')
+    : '<div class="board-groups-empty">No groups yet — create one from a ticket\'s Group field.</div>';
+  document.body.appendChild(menu);
+
+  // position:fixed under the button, nudged back inside the viewport.
+  const r = anchor.getBoundingClientRect();
+  menu.style.top = `${Math.round(r.bottom + 4)}px`;
+  menu.style.left = `${Math.round(Math.min(r.left, window.innerWidth - menu.offsetWidth - 8))}px`;
+
+  // Outside-click AND Escape in one call. The anchor counts as "inside" so a
+  // second click on the button toggles through the branch above instead of
+  // closing and immediately reopening.
+  const close = bindMenuDismiss(menu, () => menu.remove(),
+    (ev) => !menu.contains(ev.target) && !anchor.contains(ev.target));
+
+  menu.querySelectorAll('.board-groups-opt').forEach(opt => {
+    opt.addEventListener('click', () => {
+      const g = _groupById(opt.dataset.groupId);
+      close();
+      if (g) _openGroupSkillsDialog(g.id);
+    });
+  });
+}
+
+// The group's default skills, in one place. Same picker as the ticket dialog;
+// every write lands immediately and repaints the board plus any open ticket,
+// whose inherited "(group)" chips come from exactly this list.
+function _openGroupSkillsDialog(groupId) {
+  document.getElementById('board-gskills-modal')?.remove();
+  const overlay = document.createElement('div');
+  overlay.className = 'modal';
+  overlay.id = 'board-gskills-modal';
+  const g0 = _groupById(groupId);
+  if (!g0) { _toast('Group not found'); return; }
+  overlay.innerHTML = `
+    <div class="modal-content board-gskills-content">
+      <div class="modal-header">
+        <h4 style="margin:0;margin-right:auto;">Skills — ${_groupChipHtml(g0.name)}</h4>
+        <button class="close-btn" id="gs-close">✖</button>
+      </div>
+      <div class="board-gskills-body">
+        <div class="board-field">
+          <label>Attached <span style="opacity:.5;font-weight:normal">— every ticket in this group inherits these</span></label>
+          <div id="gs-chips" class="board-gskills-chips"></div>
+        </div>
+        <div class="board-field board-gskills-field">
+          <label>Add from installed skills</label>
+          <div id="gs-skill-picker" class="board-gskills-picker"></div>
+        </div>
+        <div style="display:flex;gap:12px;align-items:center;">
+          <span class="board-group-hint" style="flex:1;word-break:normal;">
+            The AI coder gets these SKILL.md files on top of whatever a single ticket attaches itself.
+          </span>
+          <button class="board-btn primary" id="gs-done">Done</button>
+        </div>
+      </div>
+    </div>`;
+  document.body.appendChild(overlay);
+
+  // Window chrome: drag by the header, resize from any edge, dock — the same
+  // shared helper every other tool window uses, so this behaves like them.
+  const content = overlay.querySelector('.modal-content');
+  const header = overlay.querySelector('.modal-header');
+  makeWindowDraggable(overlay, {
+    content,
+    header,
+    minWidth: 380,
+    minHeight: 320,
+    skipSelector: 'button, input, select, textarea, .close-btn, .board-btn, .board-chip',
+  });
+
+  const chipBox = overlay.querySelector('#gs-chips');
+  // Always re-read from _groups: _refreshSkillViews() replaces the array
+  // wholesale, so a captured group object goes stale after the first write.
+  const current = () => (_groupById(groupId) || {}).skills || [];
+  const renderChips = () => {
+    const skills = current();
+    chipBox.innerHTML = skills.length
+      ? skills.map(s =>
+          `<span class="board-chip" title="Default skill for every ticket in this group">🧠 ${_esc(s)}`
+          + ` <button class="gs-skill-remove" data-skill="${_esc(s)}" title="Remove from the group's defaults"`
+          + ` style="background:none;border:none;cursor:pointer;opacity:.6;padding:0 2px;">✕</button></span>`).join('')
+      : '<span style="opacity:.4">None — tickets in this group start with no extra skills</span>';
+    chipBox.querySelectorAll('.gs-skill-remove').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const name = btn.dataset.skill;
+        // No confirm: removing defaults is the whole point of this dialog,
+        // unlike the ticket dialog where the same ✕ is easy to hit by accident.
+        if (await _saveGroupSkills(_groupById(groupId), current().filter(s => s !== name))) update();
+      });
+    });
+  };
+  // Chips and list are two views of the same set: a removed skill returns to
+  // the list, an added one leaves it. Repaint both after every write.
+  const update = () => { renderChips(); picker?.refresh(); };
+
+  let picker = null;
+  renderChips();
+  picker = _mountSkillPicker(overlay.querySelector('#gs-skill-picker'), {
+    idPrefix: 'gs',
+    assigned: current,
+    // A window whose only job is picking skills shows the list outright — no
+    // dropdown to open, nothing clipped by the dialog edge.
+    inline: true,
+    placeholder: 'Filter installed skills (Brain → Skills)…',
+    onPick: async (name) => {
+      if (await _saveGroupSkills(_groupById(groupId), [...current(), name])) update();
+    },
+  });
+  picker.focus();   // the window exists to filter and pick — start in the box
+
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    document.removeEventListener('keydown', onKey, true);
+    overlay.remove();
+  };
+  const onKey = (e) => {
+    if (e.key !== 'Escape' || !document.getElementById('board-gskills-modal')) return;
+    // A skill DROPDOWN owns Escape while it is open (the ui.js arbiter pops it
+    // off the menu stack). This listener is capture-phase, so it would
+    // otherwise beat the arbiter and close the whole dialog with it. The
+    // inline list is never "open" in that sense — it must not block Escape.
+    if (overlay.querySelector('.bd-skill-menu:not(.bd-skill-menu-inline):not([hidden])')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    close();
+  };
+  document.addEventListener('keydown', onKey, true);
+  overlay.querySelector('#gs-close').addEventListener('click', close);
+  overlay.querySelector('#gs-done').addEventListener('click', close);
+  // Backdrop click closes — same press-started-on-backdrop guard as elsewhere.
+  let downOnBackdrop = false;
+  overlay.addEventListener('mousedown', (e) => { downOnBackdrop = (e.target === overlay); });
+  overlay.addEventListener('click', (e) => { if (e.target === overlay && downOnBackdrop) close(); });
+}
+
 function _fmtTok(n) {
   n = Number(n) || 0;
+  // A cached agent run reaches millions of billed input tokens, and "3247k"
+  // is a number you have to stop and parse. Roll over to M.
+  if (n >= 1_000_000) return (n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 1) + 'M';
   return n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1) + 'k' : String(n);
 }
 
 // Ticket-total AI token usage (accumulated in pipeline_state.tokens by the
 // pipeline across all stage runs, including retries and re-assignments).
+// Prompt-cache pricing multipliers (Anthropic): a cache READ bills at a tenth
+// of the input rate, a cache WRITE at 1.25x. Folding both into an "effective
+// input token" count lets the chat's own MODEL_PRICING table price a run
+// without teaching it about caching.
+const _CACHE_READ_RATE = 0.1;
+const _CACHE_WRITE_RATE = 1.25;
+
+function _effectiveInputTokens(t) {
+  return (Number(t.in) || 0)
+    + (Number(t.cache_read) || 0) * _CACHE_READ_RATE
+    + (Number(t.cache_write) || 0) * _CACHE_WRITE_RATE;
+}
+
+// Dollar estimate for a token bucket, or null when nothing is billable.
+// Per-model because a ticket's stages can run on different models/endpoints —
+// and a local or subscription endpoint costs nothing per token, so it must not
+// be billed at cloud rates.
+function _aiCost(tok) {
+  const perModel = tok && tok.per_model;
+  if (!perModel) return null;
+  let total = 0;
+  let priced = false;
+  for (const [model, t] of Object.entries(perModel)) {
+    if (!isCostTrackedEndpoint(t.endpoint)) continue;
+    const c = getModelCost(model, _effectiveInputTokens(t), Number(t.out) || 0);
+    if (c == null) continue;
+    total += c;
+    priced = true;
+  }
+  return priced ? total : null;
+}
+
+function _fmtCost(usd) {
+  if (usd == null) return '';
+  if (usd > 0 && usd < 0.01) return '<$0.01';
+  return '$' + usd.toFixed(usd < 1 ? 3 : 2);
+}
+
 function _aiTokensHtml(ps) {
   const tok = ps && ps.tokens;
-  if (!tok || (!tok.in && !tok.out)) return '';
-  return `<span class="board-card-meta" title="Total AI tokens spent on this ticket (input / output)">Σ ${_fmtTok(tok.in)} in / ${_fmtTok(tok.out)} out</span>`;
+  if (!tok || (!tok.in && !tok.out && !tok.cache_read)) return '';
+  // `in` alone reads as ~50 tokens for a whole cached agent run — the billed
+  // input is fresh + cache traffic, so show the sum and break it out on hover.
+  const cached = (Number(tok.cache_read) || 0) + (Number(tok.cache_write) || 0);
+  const totalIn = (Number(tok.in) || 0) + cached;
+  const title = `Total AI tokens for this ticket — input ${_fmtTok(totalIn)}`
+    + (cached ? ` (${_fmtTok(tok.in)} fresh + ${_fmtTok(cached)} from the prompt cache)` : '')
+    + ` / output ${_fmtTok(tok.out)}`;
+  const cost = _aiCost(tok);
+  const costHtml = cost == null ? ''
+    : ` · <span title="Estimated at this model's list price; cache reads bill at 0.1x and writes at 1.25x">~${_fmtCost(cost)}</span>`;
+  // Effort next to spend: rounds and tool calls are what you actually want when
+  // asking "why did this ticket cost that much / why did it stop there".
+  const rounds = Number(tok.rounds) || 0;
+  const calls = Number(tok.tool_calls) || 0;
+  const effort = rounds
+    ? ` · <span title="Agent rounds and tool calls across every stage run on this ticket">↻ ${rounds} ⚒ ${calls}</span>`
+    : '';
+  return `<span class="board-card-meta" title="${_esc(title)}">Σ ${_fmtTok(totalIn)} in / ${_fmtTok(tok.out)} out${costHtml}${effort}</span>`;
 }
 
 function _aiSectionHtml(t) {
@@ -1102,6 +1426,215 @@ function _aiSectionHtml(t) {
   return '';
 }
 
+function _skillChipsHtml(t) {
+  const own = t.skills || [];
+  const ownLower = new Set(own.map(s => String(s).toLowerCase()));
+  const group = _groupByName(t.group);
+  // Group defaults apply to every ticket in the group; hide ones the ticket
+  // already carries itself so each skill renders exactly once.
+  const inherited = (group && group.skills || []).filter(s => !ownLower.has(String(s).toLowerCase()));
+  const chips = own.map(s =>
+    `<span class="board-chip" title="Attached skill — its SKILL.md is injected into the AI coder's context">🧠 ${_esc(s)}` +
+    ` <button class="bd-skill-remove" data-skill="${_esc(s)}" title="Remove skill from this ticket"` +
+    ` style="background:none;border:none;cursor:pointer;opacity:.6;padding:0 2px;">✕</button></span>`
+  ).concat(inherited.map(s =>
+    `<span class="board-chip" style="opacity:.75;border-style:dashed;" title="Group default — applies to every ticket in '${_esc(t.group || '')}'">🧠 ${_esc(s)} <em style="opacity:.6;font-style:normal;font-size:.85em">(group)</em>` +
+    ` <button class="bd-gskill-remove" data-skill="${_esc(s)}" title="Remove from the group's defaults (affects all its tickets)"` +
+    ` style="background:none;border:none;cursor:pointer;opacity:.6;padding:0 2px;">✕</button></span>`
+  ));
+  if (!chips.length) return '<span style="opacity:.4">None — the pipeline runs without extra skills</span>';
+  return chips.join('');
+}
+
+const _CARET_SVG = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor"'
+  + ' stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>';
+
+// Searchable dropdown over the installed skills (Brain → Skills), mounted into
+// `host`. Shared by the ticket dialog and the group-skills popup — they attach
+// the very same way and differ only in the row they persist to.
+//
+//   opts.idPrefix — namespaces the element ids ('bd' → #bd-skill-input)
+//   opts.assigned — () => names already attached; they drop out of the list
+//   opts.onPick   — (canonicalName) => void, once per committed pick
+//   opts.inline   — render the list in the layout (always open) instead of as
+//                   a dropdown; for a window whose whole job is picking skills
+//
+// Deliberately not a datalist element: Firefox suppresses those under
+// autocomplete="off", and their `change` event only fires on blur, so a
+// clicked suggestion appeared to do nothing until the field was left.
+function _mountSkillPicker(host, opts) {
+  const idp = opts.idPrefix || 'sk';
+  const inline = opts.inline === true;
+  host.innerHTML = `
+    <div class="bd-skill-combo${inline ? ' bd-skill-inline' : ''}">
+      <input class="board-input" id="${idp}-skill-input" role="combobox" aria-expanded="${inline}"
+             aria-controls="${idp}-skill-menu" aria-autocomplete="list" autocomplete="off"
+             placeholder="${_esc(opts.placeholder || 'Search installed skills (Brain → Skills)…')}">
+      ${inline ? '' : `<button type="button" class="bd-skill-caret" id="${idp}-skill-caret" tabindex="-1"
+              aria-label="Show all installed skills">${_CARET_SVG}</button>`}
+      <div class="bd-skill-menu${inline ? ' bd-skill-menu-inline' : ''}" id="${idp}-skill-menu"
+           role="listbox"${inline ? '' : ' hidden'}></div>
+    </div>`;
+  const skillInput = host.querySelector(`#${idp}-skill-input`);
+  const skillMenu = host.querySelector(`#${idp}-skill-menu`);
+  const skillCaret = host.querySelector(`#${idp}-skill-caret`);
+
+  const known = new Map();  // lower-case name -> canonical name
+  let catalog = [];         // [{ name, hint }] — every installed skill, sorted
+  let activeIdx = -1;
+  const useCatalog = (list) => {
+    catalog = list;
+    known.clear();
+    list.forEach(sk => known.set(sk.name.toLowerCase(), sk.name));
+  };
+  // Seed from the cache so a re-rendered dialog (every chip add does one) has
+  // its list right away, then revalidate in the background — skills installed
+  // via Brain → Skills mid-session still show up.
+  if (_skillCatalog) useCatalog(_skillCatalog);
+  fetch(`${API_BASE}/api/skills`, { credentials: 'same-origin' })
+    .then(r => (r.ok ? r.json() : { skills: [] }))
+    .then(d => {
+      const byName = new Map();
+      (d.skills || []).forEach(sk => {
+        const name = String(sk?.name || '').trim();
+        if (!name || byName.has(name.toLowerCase())) return;
+        byName.set(name.toLowerCase(), {
+          name,
+          hint: [sk.category, String(sk.description || '').slice(0, 80)].filter(Boolean).join(' — '),
+        });
+      });
+      _skillCatalog = [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
+      useCatalog(_skillCatalog);
+      if (!skillMenu.hidden) renderMenu();
+    })
+    .catch(() => {});
+
+  // Everything installed, minus what is already attached, narrowed by whatever
+  // is typed. Recomputed per render so the list stays honest as chips come and go.
+  const visibleSkills = () => {
+    const assigned = new Set((opts.assigned() || []).map(s => String(s).toLowerCase()));
+    const q = skillInput.value.trim().toLowerCase();
+    return catalog.filter(sk =>
+      !assigned.has(sk.name.toLowerCase())
+      && (!q || sk.name.toLowerCase().includes(q) || sk.hint.toLowerCase().includes(q)));
+  };
+  const renderMenu = () => {
+    const items = visibleSkills();
+    if (activeIdx >= items.length) activeIdx = items.length - 1;
+    if (items.length) {
+      skillMenu.innerHTML = items.map((sk, i) =>
+        `<div class="bd-skill-opt${i === activeIdx ? ' active' : ''}" role="option"`
+        + ` aria-selected="${i === activeIdx}" data-name="${_esc(sk.name)}">`
+        + `<span class="bd-skill-opt-name">${_esc(sk.name)}</span>`
+        + (sk.hint ? `<span class="bd-skill-opt-hint">${_esc(sk.hint)}</span>` : '')
+        + `</div>`).join('');
+    } else {
+      skillMenu.innerHTML = `<div class="bd-skill-menu-empty">${
+        catalog.length ? 'No matching skill' : 'No skills installed — add them in Brain → Skills'
+      }</div>`;
+    }
+  };
+  let unregEsc = () => {};
+  // Inline lists are always open, so open/close collapse to a repaint and a
+  // no-op: no Escape registration to steal the dialog's own Escape, and no
+  // blur-close that would hide the list the moment the search box is left.
+  const openMenu = () => {
+    if (inline) { renderMenu(); return; }
+    if (!skillMenu.hidden) return;
+    skillMenu.hidden = false;
+    skillInput.setAttribute('aria-expanded', 'true');
+    renderMenu();
+    // The dialog body is its own scroll box — make sure the menu has room.
+    skillInput.closest('.board-field')?.scrollIntoView({ block: 'nearest' });
+    // Escape closes this dropdown, not the surrounding dialog: the global
+    // arbiter in ui.js pops the menu stack before it considers modals. The
+    // guard keeps a torn-down dialog from acting on a detached node.
+    unregEsc = registerMenuDismiss(() => { if (skillMenu.isConnected) closeMenu(); });
+  };
+  const closeMenu = () => {
+    if (inline) return;
+    unregEsc();
+    unregEsc = () => {};
+    skillMenu.hidden = true;
+    activeIdx = -1;
+    skillInput.setAttribute('aria-expanded', 'false');
+  };
+  const attachSkill = (name) => {
+    const canonical = known.get(String(name || '').trim().toLowerCase());
+    skillInput.value = '';
+    closeMenu();
+    if (!canonical) { _toast('No installed skill with that name'); return; }
+    if ((opts.assigned() || []).some(s => String(s).toLowerCase() === canonical.toLowerCase())) return;
+    opts.onPick(canonical);
+  };
+
+  skillInput.addEventListener('focus', openMenu);
+  skillInput.addEventListener('input', () => { activeIdx = -1; openMenu(); renderMenu(); });
+  skillCaret?.addEventListener('mousedown', (e) => {   // absent in inline mode
+    e.preventDefault();  // don't steal focus from the input
+    if (skillMenu.hidden) { skillInput.focus(); openMenu(); } else { closeMenu(); }
+  });
+  // mousedown, not click: the pick has to land before the input's blur tears
+  // the menu down. Swallowing the default also keeps focus during a scrollbar
+  // drag inside the menu.
+  skillMenu.addEventListener('mousedown', (e) => {
+    e.preventDefault();
+    const opt = e.target.closest('.bd-skill-opt');
+    if (opt) attachSkill(opt.dataset.name);
+  });
+  skillInput.addEventListener('blur', closeMenu);
+  skillInput.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (skillMenu.hidden) { openMenu(); return; }
+      const items = visibleSkills();
+      if (!items.length) return;
+      activeIdx = e.key === 'ArrowDown'
+        ? (activeIdx + 1) % items.length
+        : (activeIdx <= 0 ? items.length - 1 : activeIdx - 1);
+      renderMenu();
+      skillMenu.querySelector('.bd-skill-opt.active')?.scrollIntoView({ block: 'nearest' });
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      const items = visibleSkills();
+      if (activeIdx >= 0 && items[activeIdx]) attachSkill(items[activeIdx].name);
+      else if (items.length === 1) attachSkill(items[0].name);
+      else if (skillInput.value.trim()) attachSkill(skillInput.value.trim());
+    }
+    // Escape is not handled here — the arbiter in ui.js pops the menu stack
+    // in the capture phase, so this handler never sees it.
+  });
+  if (inline) renderMenu();   // nothing opens it later — it starts visible
+  // refresh() lets an inline owner repaint once its save lands: assigned()
+  // only reports the new skill after the write round-trips.
+  return { input: skillInput, focus: () => skillInput.focus(), refresh: renderMenu };
+}
+
+// Skills persist immediately (like comments) — no Save click. Both writers
+// repaint the board and any open ticket dialog, so a chip lands the moment it
+// is picked instead of waiting for a close/reopen.
+async function _refreshSkillViews() {
+  await _fetchTickets();
+  if (document.getElementById(MODAL_ID)) _renderBoard();
+  if (_detailId) await _reloadDetail(_detailId);
+}
+
+async function _saveTicketSkills(ticketId, skills) {
+  try { await _updateTicket(ticketId, { skills }); }
+  catch (_) { _toast('Failed to update skills'); return false; }
+  await _refreshSkillViews();
+  return true;
+}
+
+async function _saveGroupSkills(group, skills) {
+  if (!group) { _toast('Group not found'); return false; }
+  try { await _updateGroup(group.id, { skills }); }
+  catch (_) { _toast('Failed to update the group defaults'); return false; }
+  await _refreshSkillViews();
+  return true;
+}
+
+
 function _detailHtml(t) {
   const prioOpts = ['', 'low', 'medium', 'high'].map(p =>
     `<option value="${p}"${(t.priority || '') === p ? ' selected' : ''}>${p ? p : '—'}</option>`).join('');
@@ -1136,6 +1669,18 @@ function _detailHtml(t) {
             <input class="board-input" id="bd-assignee" value="${_esc(t.assignee || '')}" placeholder="—"></div>
           <div class="board-field"><label>Group</label>
             <select class="board-select" id="bd-group" title="Project group — the AI pipeline works in this group's workspace folder">${groupOpts}</select></div>
+        </div>
+        <div class="board-field">
+          <label>Skills <span style="opacity:.5;font-weight:normal">— the AI coder follows these procedures</span></label>
+          <div id="bd-skill-chips" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px;">${_skillChipsHtml(t)}</div>
+          <div style="display:flex;gap:6px;">
+            <!-- _mountSkillPicker() fills this in _bindDetailEvents (ids: #bd-skill-*) -->
+            <div id="bd-skill-picker" style="flex:1;min-width:0;"></div>
+            ${t.group ? `<select class="board-select" id="bd-skill-scope" title="Attach to just this ticket, or as a default for every ticket in the group" style="max-width:11em">
+              <option value="ticket">this ticket</option>
+              <option value="group">group default</option>
+            </select>` : ''}
+          </div>
         </div>
         <div class="board-field">
           <label>Description
@@ -1187,19 +1732,55 @@ function _linkRowHtml(l, kind) {
     </div>`;
 }
 
+// One stage run's stats, as a row of chips under the comment header.
+function _commentStatsHtml(m) {
+  if (!m || !(m.tokens_in || m.tokens_out || m.cache_read)) return '';
+  const chips = [];
+  // Same accounting as the ticket total: cached input is billed input.
+  const cached = (Number(m.cache_read) || 0) + (Number(m.cache_write) || 0);
+  const totalIn = (Number(m.tokens_in) || 0) + cached;
+  const tokTitle = `${m.model || 'AI'} — input ${_fmtTok(totalIn)}`
+    + (cached ? ` (${_fmtTok(m.tokens_in)} fresh + ${_fmtTok(cached)} from the prompt cache)` : '')
+    + ` / output ${_fmtTok(m.tokens_out)}`;
+  chips.push(`<span class="board-stat" title="${_esc(tokTitle)}">⛁ ${_fmtTok(totalIn)} in · ${_fmtTok(m.tokens_out)} out</span>`);
+
+  const cost = m.model && isCostTrackedEndpoint(m.endpoint)
+    ? getModelCost(m.model, _effectiveInputTokens({
+        in: m.tokens_in, cache_read: m.cache_read, cache_write: m.cache_write,
+      }), Number(m.tokens_out) || 0)
+    : null;
+  if (cost != null) {
+    chips.push(`<span class="board-stat board-stat--cost" title="Estimated at ${_esc(m.model || '')} list price; cache reads bill at 0.1x, writes at 1.25x">~${_fmtCost(cost)}</span>`);
+  }
+  // "59/100" says the run was cut off; "3/100" says it stopped early on its
+  // own. Same number, opposite diagnosis — so always show the cap next to it.
+  if (m.rounds) {
+    const capped = m.max_rounds && m.rounds >= m.max_rounds;
+    chips.push(`<span class="board-stat${capped ? ' board-stat--capped' : ''}"`
+      + ` title="${capped ? 'Ran out of rounds — cut off mid-task' : 'Agent rounds used'}`
+      + `${m.max_rounds ? ' (stage cap ' + m.max_rounds + ')' : ''}">`
+      + `↻ ${m.rounds}${m.max_rounds ? '/' + m.max_rounds : ''}</span>`);
+  }
+  if (m.tool_calls) {
+    chips.push(`<span class="board-stat" title="Tool calls this stage made">⚒ ${_fmtTok(m.tool_calls)}</span>`);
+  }
+  // ODYSSEUS_TICKET_DEBUG_STATS only — which tools actually ate the rounds.
+  if (m.tools && Object.keys(m.tools).length) {
+    const list = Object.entries(m.tools).map(([n, n2]) => `${_esc(n)}×${n2}`).join('  ·  ');
+    chips.push(`<span class="board-comment-tools" title="Tool calls by name (ODYSSEUS_TICKET_DEBUG_STATS)">⚙ ${list}</span>`);
+  }
+  return `<div class="board-comment-stats">${chips.join('')}</div>`;
+}
+
 function _commentHtml(c) {
-  const m = c.meta;
-  const tok = (m && (m.tokens_in || m.tokens_out))
-    ? `<span class="board-card-meta" title="AI tokens for this stage run (input / output)">⛁ ${_fmtTok(m.tokens_in)} in / ${_fmtTok(m.tokens_out)} out</span>`
-    : '';
   return `
     <div class="board-comment" data-id="${_esc(c.id)}">
       <div class="board-comment-head">
         <span class="board-comment-author">${_esc(c.author || 'unknown')}</span>
         <span>· ${_esc(_timeAgo(c.created_at))}</span>
-        ${tok}
         <button class="board-comment-del" data-id="${_esc(c.id)}" title="Delete">🗑</button>
       </div>
+      ${_commentStatsHtml(c.meta)}
       <div class="board-comment-body board-md">${_md(c.body)}</div>
     </div>`;
 }
@@ -1318,6 +1899,49 @@ function _bindDetailEvents(modal, data) {
       _reloadDetail(id);
     } catch (_) { _toast('Failed to save'); }
   });
+
+  // Skills: the shared picker (_mountSkillPicker) plus the chip row. Chips
+  // persist immediately — no Save click needed. When the ticket is grouped,
+  // the scope select writes the skill to the GROUP's defaults instead, which
+  // applies to every ticket in it.
+  const skillHost = modal.querySelector('#bd-skill-picker');
+  if (skillHost) {
+    const scopeSel = modal.querySelector('#bd-skill-scope');
+    const ticketGroup = () => _groupByName(data.group);
+    // Both chip kinds count as "already attached": re-adding an inherited
+    // skill to the ticket would only render the same name twice.
+    const effectiveSkills = () => {
+      const g = ticketGroup();
+      return [...(data.skills || []), ...((g && g.skills) || [])];
+    };
+    _mountSkillPicker(skillHost, {
+      idPrefix: 'bd',
+      assigned: effectiveSkills,
+      onPick: (name) => {
+        if (scopeSel && scopeSel.value === 'group') {
+          const g = ticketGroup();
+          _saveGroupSkills(g, [...((g && g.skills) || []), name]);
+        } else {
+          _saveTicketSkills(id, [...(data.skills || []), name]);
+        }
+      },
+    });
+    modal.querySelectorAll('.bd-skill-remove').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const name = btn.dataset.skill;
+        _saveTicketSkills(id, (data.skills || []).filter(s => s !== name));
+      });
+    });
+    modal.querySelectorAll('.bd-gskill-remove').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const name = btn.dataset.skill;
+        const g = ticketGroup();
+        if (!g) return;
+        if (!confirm(`Remove "${name}" from the defaults of group "${g.name}"?\nThis affects every ticket in the group.`)) return;
+        _saveGroupSkills(g, (g.skills || []).filter(s => s !== name));
+      });
+    });
+  }
 
   modal.querySelector('#bd-delete').addEventListener('click', async () => {
     if (!confirm('Delete this ticket? This cannot be undone.')) return;
@@ -1491,11 +2115,16 @@ function _captureDetailState(modal) {
   const active = document.activeElement;
   const cInput = modal.querySelector('#bd-comment-input');
   const dInput = modal.querySelector('#bd-description');
+  const sInput = modal.querySelector('#bd-skill-input');
   const body = modal.querySelector('.board-detail-body');
   const content = modal.querySelector('.modal-content');
   return {
     comment: cInput ? cInput.value : '',
     commentFocused: !!(cInput && active === cInput),
+    // Attaching a skill re-renders the dialog while the picker still has
+    // focus — hand it back so chips can be added one after another.
+    skillQuery: sInput ? sInput.value : '',
+    skillFocused: !!(sInput && active === sInput),
     desc: dInput ? dInput.value : null,
     descEditing: !!(dInput && dInput.style.display !== 'none'),
     descFocused: !!(dInput && active === dInput),
@@ -1532,11 +2161,15 @@ function _restoreDetailState(modal, st) {
     if (dView) dView.style.display = 'none';
     if (dEditBtn) dEditBtn.textContent = '👁 Preview';
   }
+  const sInput = modal.querySelector('#bd-skill-input');
+  if (sInput && st.skillQuery) sInput.value = st.skillQuery;
   if (cInput && st.commentFocused) {
     cInput.focus();
     try { cInput.setSelectionRange(cInput.value.length, cInput.value.length); } catch (_) {}
   } else if (dInput && st.descFocused && st.descEditing) {
     dInput.focus();
+  } else if (sInput && st.skillFocused) {
+    sInput.focus();   // the focus handler reopens the dropdown, minus the new chip
   }
   const body = modal.querySelector('.board-detail-body');
   if (body) body.scrollTop = st.scrollTop;

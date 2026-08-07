@@ -81,6 +81,25 @@ RUN pip install --no-cache-dir -r requirements.txt \
 # lib installed above; see the apt note near the top of this stage.
 RUN pip install --no-cache-dir python-magic==0.4.27
 
+# graphify — code-knowledge-graph CLI for the ticket-AI coder. It lets a stage
+# agent ask "where is X handled?" and get a scoped subgraph back, instead of
+# re-deriving the project layout with a dozen greps on every run (the coder
+# burned 59 rounds and 50 bash calls re-investigating an already-implemented
+# feature before this).
+#
+# Its OWN venv, not the app env: it pulls numpy plus ~25 tree-sitter grammars,
+# and requirements.txt has its own (unpinned) numpy — a shared install lets a
+# graphify upgrade move the app's numpy underneath it. Only the `graphify`
+# entry point is linked onto PATH; `graphify-mcp` needs the [mcp] extra and
+# would fail on import without it. Pinned so a rebuild cannot silently change
+# the agent's tooling, and the version check fails the BUILD rather than
+# leaving a broken binary to be discovered mid-ticket.
+ARG GRAPHIFY_VERSION=0.8.51
+RUN python -m venv /opt/graphify \
+    && /opt/graphify/bin/pip install --no-cache-dir "graphifyy==${GRAPHIFY_VERSION}" \
+    && ln -s /opt/graphify/bin/graphify /usr/local/bin/graphify \
+    && graphify --version
+
 # Pre-install the patched basicsr/gfpgan/facexlib wheels built in the
 # realesrgan-wheels stage (--no-deps keeps the image lean — torch & friends are
 # pulled only when realesrgan is actually installed). With these dists already

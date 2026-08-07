@@ -1233,7 +1233,18 @@ def _anthropic_rejects_temperature(model: str) -> bool:
     # deprecated for this model", HTTP 400). Same digit-capping trick so the
     # date in old ids like `claude-3-5-sonnet-20241022` can't match as major.
     smatch = re.search(r"(?<![a-z])sonnet[-_]?(\d{1,2})(?!\d)", m)
-    return bool(smatch and int(smatch.group(1)) >= 5)
+    if smatch and int(smatch.group(1)) >= 5:
+        return True
+    # 5th-generation majors with a MAJOR-ONLY id (claude-opus-5,
+    # claude-haiku-5, …) drop the sampling params as well — the minor-based
+    # opus rule above never matches them, which silently sent temperature to
+    # brand-new models. Omitting is the safe direction for unknown future
+    # models either way: a model that still accepts temperature just runs at
+    # its provider default, while sending it to a rejecting model is a hard
+    # 400 on every request. Same digit-capping so dates in legacy ids
+    # (claude-3-opus-20240229) can't be read as a major.
+    fmatch = re.search(r"(?<![a-z])(?:opus|haiku)[-_]?(\d{1,2})(?!\d)", m)
+    return bool(fmatch and int(fmatch.group(1)) >= 5)
 
 
 def _anthropic_thinking_on_by_default(model: str) -> bool:
@@ -1245,6 +1256,56 @@ def _anthropic_thinking_on_by_default(model: str) -> bool:
         return False
     smatch = re.search(r"(?<![a-z])sonnet[-_]?(\d{1,2})(?!\d)", model.lower())
     return bool(smatch and int(smatch.group(1)) >= 5)
+
+
+_ANTHROPIC_EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
+
+
+def _anthropic_effort_config(model, effort):
+    """(thinking_config, effort) that are SAFE to send to this model, or (None, None).
+
+    ``output_config.effort`` and adaptive thinking exist only on newer Claude
+    models, and the accepted level set varies by generation — an unsupported
+    field or level is a hard 400 on every request, so unknown models get
+    (None, None) (provider default) instead of a guess:
+
+    - Fable/Mythos: thinking is always on — send effort only.
+    - Opus >= 4.7, Sonnet >= 5, any major-only 5+ id: adaptive + all levels.
+    - Opus 4.6 / Sonnet 4.6: adaptive; "xhigh" arrived with 4.7 -> clamp to "high".
+    - Opus 4.5: effort low/medium/high only, no adaptive thinking.
+    - Haiku and everything older/unknown: no support.
+
+    Same digit-capping as _anthropic_rejects_temperature so dates in legacy
+    ids (claude-opus-4-20250514, claude-3-5-sonnet-20241022) never parse as
+    version numbers.
+    """
+    eff = (effort or "").strip().lower() if isinstance(effort, str) else ""
+    if eff not in _ANTHROPIC_EFFORT_LEVELS or not isinstance(model, str) or not model:
+        return None, None
+    m = model.lower()
+    if re.search(r"(?<![a-z])(fable|mythos)(?![a-z])", m):
+        return None, eff
+    om = re.search(r"(?<![a-z])opus[-_]?(\d{1,2})(?!\d)(?:[-_.](\d{1,2})(?!\d))?", m)
+    if om:
+        major = int(om.group(1))
+        minor = int(om.group(2)) if om.group(2) else None
+        if major >= 5 or (minor is not None and (major, minor) >= (4, 7)):
+            return {"type": "adaptive"}, eff
+        if minor is not None and (major, minor) == (4, 6):
+            return {"type": "adaptive"}, ("high" if eff == "xhigh" else eff)
+        if minor is not None and (major, minor) == (4, 5):
+            return None, (eff if eff in ("low", "medium", "high") else "high")
+        return None, None
+    sm = re.search(r"(?<![a-z])sonnet[-_]?(\d{1,2})(?!\d)(?:[-_.](\d{1,2})(?!\d))?", m)
+    if sm:
+        major = int(sm.group(1))
+        minor = int(sm.group(2)) if sm.group(2) else None
+        if major >= 5:
+            return {"type": "adaptive"}, eff
+        if minor is not None and (major, minor) >= (4, 6):
+            return {"type": "adaptive"}, ("high" if eff == "xhigh" else eff)
+        return None, None
+    return None, None
 
 # Reasoning effort level sent to Mistral thinking-capable models. Mistral's
 # API accepts "high", "medium", "low", "none" — see
@@ -1397,8 +1458,15 @@ def _messages_char_size(chat_messages) -> int:
     return total
 
 
-def _build_anthropic_payload(model, messages, temperature, max_tokens, stream=False, tools=None, oauth_identity=False):
-    """Convert OpenAI-style messages to Anthropic format."""
+def _build_anthropic_payload(model, messages, temperature, max_tokens, stream=False, tools=None, oauth_identity=False, effort=None):
+    """Convert OpenAI-style messages to Anthropic format.
+
+    ``effort`` opts a request into adaptive thinking + ``output_config.effort``
+    (version-gated via _anthropic_effort_config). ONLY pass it for single-shot
+    calls without tool history: this adapter keeps history in OpenAI format,
+    so thinking blocks from earlier assistant tool turns cannot be replayed
+    back unchanged — a thinking-enabled multi-round tool conversation 400s.
+    """
     system_parts = []
     chat_messages = []
     for m in messages:
@@ -1453,12 +1521,19 @@ def _build_anthropic_payload(model, messages, temperature, max_tokens, stream=Fa
     # older Claude models still take it.
     if not _anthropic_rejects_temperature(model):
         payload["temperature"] = temperature
-    # Sonnet 5 runs adaptive thinking when `thinking` is omitted. This adapter
-    # keeps conversation history in OpenAI format, so thinking blocks from
-    # earlier assistant tool turns cannot be replayed back unchanged (which
-    # Anthropic requires) — multi-round tool calls would 400. Run these models
-    # thinking-off; Fable (always-on, rejects an explicit disable) is excluded.
-    if _anthropic_thinking_on_by_default(model):
+    thinking_cfg, safe_effort = _anthropic_effort_config(model, effort)
+    if safe_effort:
+        payload["output_config"] = {"effort": safe_effort}
+    if thinking_cfg:
+        # Deep-reasoning opt-in for single-shot calls (see docstring).
+        payload["thinking"] = thinking_cfg
+    elif _anthropic_thinking_on_by_default(model):
+        # Sonnet 5 runs adaptive thinking when `thinking` is omitted. This
+        # adapter keeps conversation history in OpenAI format, so thinking
+        # blocks from earlier assistant tool turns cannot be replayed back
+        # unchanged (which Anthropic requires) — multi-round tool calls would
+        # 400. Run these models thinking-off; Fable (always-on, rejects an
+        # explicit disable) is excluded.
         payload["thinking"] = {"type": "disabled"}
     if system_parts:
         system_text = "\n\n".join(system_parts)
@@ -2068,8 +2143,14 @@ async def llm_call_async(
     prompt_type: Optional[str] = None,
     session_id: Optional[str] = None,
     workload: str = "foreground",
+    effort: Optional[str] = None,
 ) -> str:
-    """Asynchronous LLM call using httpx with connection pooling, timeout, retry logic, and performance logging."""
+    """Asynchronous LLM call using httpx with connection pooling, timeout, retry logic, and performance logging.
+
+    ``effort`` enables adaptive thinking + output_config.effort on Anthropic
+    models that support it (single-shot calls only — see
+    _build_anthropic_payload); other providers ignore it.
+    """
     provider = _detect_provider(url)
     messages_copy = _sanitize_llm_messages(messages)
 
@@ -2087,6 +2168,8 @@ async def llm_call_async(
         messages_copy = non_sys
 
     cache_key = _get_cache_key(url, model, messages_copy, temperature, max_tokens)
+    if effort:
+        cache_key += f":effort={effort}"  # a deep-think answer ≠ the default answer
     cached_response = _get_cached_response(cache_key)
     if cached_response:
         logger.debug(f"Returning cached response for key: {cache_key}")
@@ -2140,7 +2223,8 @@ async def llm_call_async(
         target_url = _normalize_anthropic_url(url)
         h = _build_anthropic_headers(headers)
         payload = _build_anthropic_payload(model, messages_copy, temperature, max_tokens,
-                                           oauth_identity=_is_anthropic_oauth(headers))
+                                           oauth_identity=_is_anthropic_oauth(headers),
+                                           effort=effort)
     elif provider == "ollama":
         target_url = _normalize_ollama_url(url)
         h = {"Content-Type": "application/json"}
@@ -2492,6 +2576,11 @@ async def _stream_llm_inner(url: str, model: str, messages: List[Dict], temperat
     if provider == "anthropic":
         _anth_input_tokens = 0
         _anth_output_tokens = 0
+        # Cached prompt tokens are BILLED input (read at 0.1x, written at
+        # 1.25x) but Anthropic reports them outside `input_tokens`. Carry them
+        # to the caller or every cached round looks like ~50 input tokens.
+        _anth_cache_read = 0
+        _anth_cache_write = 0
         # Track tool_use blocks: {index: {id, name, arguments_json}}
         _anth_tool_blocks: Dict[int, Dict] = {}
         _anth_block_idx = -1
@@ -2551,6 +2640,8 @@ async def _stream_llm_inner(url: str, model: str, messages: List[Dict], temperat
                             # stable system+tools prefix was served from cache this round.
                             _c_read = _u.get("cache_read_input_tokens", 0)
                             _c_write = _u.get("cache_creation_input_tokens", 0)
+                            _anth_cache_read = _c_read
+                            _anth_cache_write = _c_write
                             if _c_read or _c_write:
                                 logger.info(
                                     "[anthropic-cache] read=%s write=%s fresh_input=%s",
@@ -2570,8 +2661,8 @@ async def _stream_llm_inner(url: str, model: str, messages: List[Dict], temperat
                                         "arguments": tb["arguments"],
                                     })
                                 yield f'data: {json.dumps({"type": "tool_calls", "calls": calls})}\n\n'
-                            if _anth_input_tokens or _anth_output_tokens:
-                                yield f'data: {json.dumps({"type": "usage", "data": {"input_tokens": _anth_input_tokens, "output_tokens": _anth_output_tokens}})}\n\n'
+                            if _anth_input_tokens or _anth_output_tokens or _anth_cache_read:
+                                yield f'data: {json.dumps({"type": "usage", "data": {"input_tokens": _anth_input_tokens, "output_tokens": _anth_output_tokens, "cache_read_input_tokens": _anth_cache_read, "cache_creation_input_tokens": _anth_cache_write}})}\n\n'
                             yield "data: [DONE]\n\n"
                             return
                         elif evt == "error":

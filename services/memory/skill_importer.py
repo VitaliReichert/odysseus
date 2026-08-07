@@ -14,9 +14,9 @@ from src.url_safety import check_outbound_url
 
 logger = logging.getLogger(__name__)
 
-MAX_FILES = 64
-MAX_TOTAL_BYTES = 2_000_000
-MAX_FILE_BYTES = 400_000
+MAX_FILES = 128
+MAX_TOTAL_BYTES = 4_000_000
+MAX_FILE_BYTES = 1_000_000
 ALLOWED_SUFFIXES = (
     ".md", ".txt", ".json", ".yaml", ".yml", ".py", ".sh", ".toml",
     ".js", ".ts", ".css", ".html", ".xml", ".csv",
@@ -273,10 +273,28 @@ def fetch_skill_bundle(url: str) -> Tuple[Dict[str, str], ResolvedSource]:
 
 
 def pick_skill_md(files: Dict[str, str]) -> Tuple[str, str]:
-    for rel, content in files.items():
-        if rel.lower().endswith("skill.md"):
-            return rel, content
-    raise SkillImportError("bundle has no SKILL.md")
+    """Pick the bundle's own SKILL.md.
+
+    The shallowest one wins — anything nested deeper belongs to a sub-skill or
+    an example, not to the skill being imported. Several at that same depth
+    means the URL points at a multi-skill repo rather than at one skill, which
+    we refuse instead of installing an arbitrary one.
+    """
+    matches = sorted(rel for rel in files if rel.lower().endswith("skill.md"))
+    if not matches:
+        raise SkillImportError("bundle has no SKILL.md")
+
+    shallowest = min(rel.count("/") for rel in matches)
+    top = [rel for rel in matches if rel.count("/") == shallowest]
+    if len(top) > 1:
+        names = ", ".join(
+            rel.split("/")[-2] if "/" in rel else rel for rel in top
+        )
+        raise SkillImportError(
+            "this repo holds several skills — link to a single skill folder "
+            f"(.../tree/<branch>/<path-to-skill>), one of: {names}"
+        )
+    return top[0], files[top[0]]
 
 
 def default_category_from_source(src: ResolvedSource) -> str:

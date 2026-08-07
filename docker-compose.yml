@@ -61,6 +61,9 @@ services:
       # in Settings → Ticket AI Agents is left empty (matches the bind mount
       # above, so agent-written code lands on the host under ./workspace).
       - ODYSSEUS_TICKET_WORKSPACE=${ODYSSEUS_TICKET_WORKSPACE:-/app/workspace}
+      # Verbose ticket-AI stage stats (which tools each stage called, how
+      # often) on the ticket comments. Debugging aid — off by default.
+      - ODYSSEUS_TICKET_DEBUG_STATS=${ODYSSEUS_TICKET_DEBUG_STATS:-}
       - ODYSSEUS_SCRIPT_HOST=${ODYSSEUS_SCRIPT_HOST:-localhost}
       - ODYSSEUS_CHAT_UPLOAD_MAX_BYTES=${ODYSSEUS_CHAT_UPLOAD_MAX_BYTES:-10485760}
       - ODYSSEUS_GALLERY_UPLOAD_MAX_BYTES=${ODYSSEUS_GALLERY_UPLOAD_MAX_BYTES:-104857600}

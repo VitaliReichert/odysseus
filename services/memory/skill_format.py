@@ -251,9 +251,17 @@ def parse_body(body: str) -> Dict[str, Any]:
     for line in body.splitlines():
         m = re.match(r"^##\s+(.*?)\s*$", line)
         if m:
-            heading = m.group(1).strip().lower()
-            key = _HEADING_TO_KEY.get(heading)
-            sections.append((key, []))
+            key = _HEADING_TO_KEY.get(m.group(1).strip().lower())
+            if key is None:
+                # A heading of the skill's own — imported SKILL.md files bring
+                # their own structure ("## Workflow", "## Running the search
+                # tool"). Keep it with its prose: dropping it flattened
+                # multi-step procedures into one anonymous run of text and
+                # orphaned the ### sub-headings underneath, which survive
+                # because they don't match this pattern.
+                sections.append((None, [line]))
+            else:
+                sections.append((key, []))
             continue
         sections[-1][1].append(line)
 

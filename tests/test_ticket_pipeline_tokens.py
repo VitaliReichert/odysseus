@@ -52,13 +52,30 @@ def test_stage_usage_lands_on_comment_and_ticket_total(monkeypatch):
 
     async def fake_run_stage(stage, ticket_id, owner, feedback=None):
         if stage == "coder":
-            return "Implemented.", {"tokens_in": 1000, "tokens_out": 200}
-        return "Fine.\nVERDICT: PASS", {"tokens_in": 500, "tokens_out": 50}
+            return "Implemented.", {"tokens_in": 1000, "tokens_out": 200,
+                                    "cache_read": 40000, "cache_write": 3000,
+                                    "model": "claude-opus-5", "endpoint": "https://api.example/v1"}, False
+        return ("Fine.\nVERDICT: PASS", {"tokens_in": 500, "tokens_out": 50,
+                                         "cache_read": 0, "cache_write": 0,
+                                         "model": "claude-opus-5", "endpoint": "https://api.example/v1"}, False)
 
     monkeypatch.setattr(tp, "_run_stage", fake_run_stage)
     asyncio.run(tp._drive(tid, None))
 
-    assert tp._get_state(tid, None).get("tokens") == {"in": 1500, "out": 250}
+    tokens = tp._get_state(tid, None).get("tokens")
+    assert tokens["in"] == 1500
+    assert tokens["out"] == 250
+    # Cached input is billed input — kept separate because it prices at 0.1x
+    # (read) and 1.25x (write), not at the fresh-input rate.
+    assert tokens["cache_read"] == 40000
+    assert tokens["cache_write"] == 3000
+    # Per-model so a ticket whose stages ran on different models can be priced,
+    # and so a local/subscription endpoint can be excluded from the estimate.
+    assert tokens["per_model"]["claude-opus-5"] == {
+        "in": 1500, "out": 250, "cache_read": 40000, "cache_write": 3000,
+        "rounds": 0, "tool_calls": 0,
+        "endpoint": "https://api.example/v1",
+    }
 
     db = SessionLocal()
     try:
@@ -66,8 +83,11 @@ def test_stage_usage_lands_on_comment_and_ticket_total(monkeypatch):
                  db.query(TicketComment).filter(TicketComment.ticket_id == tid).all() if c.meta]
     finally:
         db.close()
-    assert {"stage": "coder", "tokens_in": 1000, "tokens_out": 200} in metas
-    assert {"stage": "reviewer", "tokens_in": 500, "tokens_out": 50} in metas
+    by_stage = {m["stage"]: m for m in metas}
+    assert by_stage["coder"]["tokens_in"] == 1000
+    assert by_stage["coder"]["cache_read"] == 40000
+    assert by_stage["coder"]["model"] == "claude-opus-5"
+    assert by_stage["reviewer"]["tokens_out"] == 50
 
 
 def test_bare_text_stage_result_still_works(monkeypatch):

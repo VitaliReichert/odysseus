@@ -396,8 +396,22 @@ class SkillsManager:
         if not files:
             raise SkillImportError("empty bundle")
         _rel, skill_md = pick_skill_md(files)
+        # Re-root the bundle at the SKILL.md's own directory. A bundle fetched
+        # from a repo subfolder carries its full repo-relative paths, so without
+        # this the assets land under a `.claude/skills/<name>/` tail inside the
+        # skill dir and every relative path in the SKILL.md points at nothing.
+        base = _rel.rsplit("/", 1)[0] if "/" in _rel else ""
+        if base:
+            prefix = f"{base}/"
+            files = {
+                rel[len(prefix):]: content
+                for rel, content in files.items()
+                if rel.startswith(prefix)
+            }
+
         sk = Skill.from_markdown(skill_md)
-        nm = slugify(sk.name or _rel.split("/")[-2] or "skill")
+        parts = _rel.split("/")
+        nm = slugify(sk.name or (parts[-2] if len(parts) >= 2 else "") or "skill")
         cat = slugify(category or sk.category or "imported", fallback="imported")
 
         existing = {s["name"] for s in self.load_all()}
