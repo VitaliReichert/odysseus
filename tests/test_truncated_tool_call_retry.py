@@ -102,7 +102,9 @@ def test_pipeline_passes_output_budget(monkeypatch):
         yield "data: [DONE]\n\n"
     monkeypatch.setattr(al, "stream_agent_loop", fake_loop)
 
-    text, usage = asyncio.run(tp._run_agent(
+    # (text, usage, exhausted) — the third element arrived with the
+    # rounds_exhausted flag; a stage that ran out of rounds is not "done".
+    text, _usage, _exhausted = asyncio.run(tp._run_agent(
         system="s", user="u", chat_url="http://x", model="m", headers={},
         owner=None, workspace=None, relevant={"bash"}, disabled=set(),
         max_rounds=5,

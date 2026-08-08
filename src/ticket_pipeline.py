@@ -37,6 +37,7 @@ import json
 import logging
 import os
 import re
+import time
 import uuid
 from typing import Dict, List, Optional, Set, Tuple
 
@@ -79,6 +80,32 @@ _STAGE_MAX_ROUNDS = {"formulator": 10, "coder": 25, "reviewer": 15}
 # mid-JSON: the call never parsed, nothing was executed, and the run ended
 # as if complete. Well under every current Claude/Ollama output ceiling.
 _STAGE_MAX_TOKENS = 16384
+
+# ── Deadlines ───────────────────────────────────────────────────────────────
+# Nothing here is a performance tuning knob — they exist because an unattended
+# stage has no user to notice it wedged. A reviewer once sat 40+ minutes on a
+# single `python -m pytest tests/` that never returned: the bash tool's own cap
+# is an hour, the board showed the ticket as "running" the whole time, and the
+# pipeline had no way to notice or report it.
+#
+# _STAGE_TOOL_TIMEOUT bounds ONE tool call. The agent survives it — it gets a
+# tool result saying the call was killed and carries on with the review — so it
+# can be tight. Override per stage via ticket_agents.<stage>.tool_timeout.
+_STAGE_TOOL_TIMEOUT = 600.0        # 10 min per bash/python/web call
+# _STAGE_MAX_SECONDS bounds a WHOLE stage run, as a backstop for hangs the tool
+# cap can't see (a wedged endpoint mid-stream, a tool with no timeout of its
+# own). Hitting it ends the run, so keep it generous — a legitimate coder run
+# with a high round cap is long. Override via ticket_agents.<stage>.max_seconds.
+_STAGE_MAX_SECONDS = {"formulator": 1800.0, "coder": 7200.0, "reviewer": 3600.0}
+
+
+def _stage_seconds(stage: str, key: str, default: float) -> float:
+    """Positive float from the stage config, else ``default`` (0/blank = default)."""
+    try:
+        val = float(get_stage_config(stage).get(key) or 0)
+    except (TypeError, ValueError):
+        return default
+    return val if val > 0 else default
 
 # Reasoning effort for the formulator's SPEC-SYNTHESIS call. The exploration
 # loop must run thinking-off (the agent loop keeps history in OpenAI format
@@ -470,6 +497,141 @@ def _add_tokens(ticket_id: str, owner: Optional[str], usage: Optional[Dict]) -> 
     _update_state(ticket_id, owner, tokens=merged)
 
 
+# ── Live progress ───────────────────────────────────────────────────────────
+# A stage used to be a black box: its ONLY output was the comment written when
+# it finished, so a reviewer 40 minutes into a hung command and one that
+# crashed on round 1 looked exactly the same on the board — "AI working…", no
+# text, no way to tell. The agent loop already streams everything needed
+# (round changes, tool_start/tool_progress/tool_output, text and thinking
+# deltas); it was simply thrown away here.
+#
+# So mirror it into pipeline_state["live"] as it arrives. The board already
+# polls pipeline_state while a pipeline runs, which makes this the cheapest
+# possible path to a live ticket — no new endpoint, no socket, and it survives
+# a page reload because the progress is persisted, not pushed.
+LIVE_FLUSH_INTERVAL_S = 2.0   # coalesce writes; deltas arrive far faster
+LIVE_TEXT_CHARS = 4000        # rolling tail of the agent's own narration
+LIVE_TAIL_CHARS = 1500        # tail of the running command's output
+
+
+class _LiveProgress:
+    """Rolling snapshot of what a stage agent is doing right now.
+
+    Every setter is fire-and-forget: this is a progress display, so a failed
+    write is dropped rather than allowed to break the stage that reports it.
+    """
+
+    def __init__(self, ticket_id: str, owner: Optional[str], stage: str, name: str,
+                 max_rounds: int, model: str = "") -> None:
+        self.ticket_id = ticket_id
+        self.owner = owner
+        self.started = time.monotonic()
+        self._last_flush = 0.0
+        self._tool_started: Optional[float] = None
+        self._heartbeat: Optional[asyncio.Task] = None
+        self._stopped = False
+        self._text = ""       # visible narration (what lands in the comment)
+        self._thinking = ""   # reasoning, live only — never persisted to the comment
+        self._state: Dict = {
+            "stage": stage, "name": name, "round": 0, "max_rounds": max_rounds,
+            "model": model, "tool": None, "command": "", "tool_elapsed_s": 0,
+            "tail": "", "tool_calls": 0, "note": "",
+        }
+
+    # -- heartbeat -----------------------------------------------------------
+    # Event-driven flushing alone has the wrong failure mode: a stage that
+    # produces no events is exactly the stage worth reporting, and it would
+    # freeze the display on its last update — the ticket would look like it
+    # stopped at round 12 rather than like it is stuck ON round 12. The
+    # heartbeat keeps the clock moving so "stuck" is visibly different from
+    # "finished".
+    async def _tick(self) -> None:
+        while True:
+            await asyncio.sleep(LIVE_FLUSH_INTERVAL_S)
+            self.flush(force=True)
+
+    def start(self) -> None:
+        self.flush(force=True)
+        if self._heartbeat is None:
+            self._heartbeat = asyncio.create_task(self._tick())
+
+    def stop(self) -> None:
+        """Stop reporting. Deliberately does NOT await the heartbeat: this runs
+        in a ``finally`` that may itself be executing under cancellation, where
+        an await can re-raise and swallow the stage's real outcome. Cancelling
+        is enough — the task is parked in sleep(), so it can never flush again
+        and resurrect the block ``_clear_live`` is about to remove."""
+        self._stopped = True
+        task, self._heartbeat = self._heartbeat, None
+        if task is not None and not task.done():
+            task.cancel()
+
+    # -- mutators ------------------------------------------------------------
+    def round(self, n: int) -> None:
+        if n and n != self._state["round"]:
+            self._state["round"] = n
+            self.flush(force=True)
+
+    def text(self, chunk: str, thinking: bool = False) -> None:
+        if thinking:
+            self._thinking = (self._thinking + chunk)[-LIVE_TEXT_CHARS:]
+        else:
+            self._text = (self._text + chunk)[-LIVE_TEXT_CHARS:]
+        self.flush()
+
+    def tool_start(self, tool: str, command: str) -> None:
+        self._tool_started = time.monotonic()
+        self._state.update(tool=tool, command=(command or "").strip()[:600], tail="")
+        self._state["tool_calls"] = int(self._state.get("tool_calls") or 0) + 1
+        self.flush(force=True)
+
+    def tool_progress(self, elapsed_s: float, tail: str) -> None:
+        # Only bash/python report a tail; the elapsed clock is ours either way
+        # (see flush), so a tool with no progress reporting still ages visibly.
+        # Forced: the source already rate-limits these (PROGRESS_INTERVAL_S in
+        # src/agent_tools/subprocess_tools.py), so running them through the
+        # throttle as well would just drop every other update.
+        self._state["tail"] = (tail or "")[-LIVE_TAIL_CHARS:]
+        self.flush(force=True)
+
+    def tool_done(self, tail: str = "") -> None:
+        self._tool_started = None
+        self._state.update(tool=None, command="", tool_elapsed_s=0,
+                           tail=(tail or "")[-LIVE_TAIL_CHARS:])
+        self.flush(force=True)
+
+    def note(self, note: str) -> None:
+        self._state["note"] = note
+        self.flush(force=True)
+
+    # -- persistence ---------------------------------------------------------
+    def flush(self, force: bool = False) -> None:
+        if self._stopped:
+            return
+        now = time.monotonic()
+        if not force and (now - self._last_flush) < LIVE_FLUSH_INTERVAL_S:
+            return
+        self._last_flush = now
+        payload = dict(self._state)
+        payload["elapsed_s"] = round(now - self.started, 1)
+        if self._tool_started is not None:
+            payload["tool_elapsed_s"] = round(now - self._tool_started, 1)
+        payload["text"] = self._text[-LIVE_TEXT_CHARS:]
+        payload["thinking"] = self._thinking[-LIVE_TEXT_CHARS:]
+        try:
+            _update_state(self.ticket_id, self.owner, live=payload)
+        except Exception:
+            logger.debug("ticket_pipeline: live progress write failed", exc_info=True)
+
+
+def _clear_live(ticket_id: str, owner: Optional[str]) -> None:
+    """Drop the live block so a finished/parked stage stops looking busy."""
+    try:
+        _update_state(ticket_id, owner, live=None)
+    except Exception:
+        logger.debug("ticket_pipeline: live progress clear failed", exc_info=True)
+
+
 def _move(ticket_id: str, owner: Optional[str], new_status: str, actor: str) -> None:
     """Authoritatively move a ticket to ``new_status`` (renumber both columns + audit)."""
     from core.database import SessionLocal, TICKET_STATUSES
@@ -720,6 +882,8 @@ async def _run_agent(
     owner: Optional[str], workspace: Optional[str], relevant: Set[str], disabled: Set[str],
     max_rounds: int,
     grace_task: str = "Summarize what you accomplished and what's still pending. Be concise.",
+    tool_timeout: float = 0,
+    live: Optional[_LiveProgress] = None,
 ) -> Tuple[str, Optional[Dict], bool]:
     """Drive stream_agent_loop to completion, collecting the final text.
 
@@ -764,15 +928,33 @@ async def _run_agent(
             max_rounds=max_rounds,
             max_tokens=_STAGE_MAX_TOKENS,
             workload="background",
+            tool_timeout=tool_timeout,
         ):
             if event_str.startswith("data: ") and not event_str.startswith("data: [DONE]"):
                 try:
                     data = json.loads(event_str[6:])
                     if "delta" in data:
                         if data.get("thinking"):
+                            # Reasoning is shown live but never kept: the
+                            # formulator's text becomes the spec verbatim and
+                            # the reviewer's must end in a VERDICT line, so
+                            # thinking must not leak into either.
+                            if live:
+                                live.text(data["delta"], thinking=True)
                             continue
                         full_text += data["delta"]
+                        if live:
+                            live.text(data["delta"])
+                    elif data.get("type") == "tool_start":
+                        if live:
+                            live.tool_start(data.get("tool") or "?",
+                                            data.get("full_command") or data.get("command") or "")
+                    elif data.get("type") == "tool_progress":
+                        if live:
+                            live.tool_progress(data.get("elapsed_s") or 0, data.get("tail") or "")
                     elif data.get("type") == "agent_step":
+                        if live:
+                            live.round(int(data.get("round") or 0))
                         # A new round starts. Without this the last sentence of
                         # one round and the first of the next were concatenated
                         # with no separator at all ("…reading the working
@@ -785,6 +967,8 @@ async def _run_agent(
                         ts = data.get("stdout") or data.get("output") or data.get("result") or ""
                         if isinstance(ts, str) and ts.strip():
                             tool_results.append(f"[{data.get('tool', '?')}] {ts[:500]}")
+                        if live:
+                            live.tool_done(ts if isinstance(ts, str) else "")
                     elif data.get("type") == "rounds_exhausted":
                         # The loop ran out of rounds mid-task. Nothing about
                         # the text distinguishes this from a finished run, so
@@ -815,6 +999,8 @@ async def _run_agent(
                     pass
 
     if not full_text.strip():
+        if live:
+            live.note("no text from the run — asking the model for a closing summary")
         try:
             from src.task_endpoint import task_llm_call_async
             grace = "You ran out of steps. "
@@ -1280,15 +1466,6 @@ async def _run_stage(stage: str, ticket_id: str, owner: Optional[str],
     if stage in ("coder", "reviewer") and not workspace:
         raise RuntimeError("__misconfig__:The Coder workspace directory is not set or is invalid.")
 
-    # First contact with a project folder builds the graph, so the agent opens
-    # its run with a map instead of spending rounds discovering the layout.
-    await _ensure_code_graph(workspace)
-
-    system = CORE_PREAMBLE[stage] + ("\n\n" + cfg["system_prompt"].strip() if cfg.get("system_prompt") else "")
-    user = _build_user_message(stage, snap, workspace, feedback)
-    user += _skills_context(stage, snap.get("skills") or [], owner)
-    relevant, disabled = _compute_tools(stage)
-
     # Settings override for the round cap (0/empty = stage default).
     try:
         max_rounds = int(cfg.get("max_rounds") or 0)
@@ -1297,14 +1474,40 @@ async def _run_stage(stage: str, ticket_id: str, owner: Optional[str],
     if max_rounds <= 0:
         max_rounds = _STAGE_MAX_ROUNDS.get(stage, 15)
 
-    logger.info("ticket_pipeline: running %s on ticket %s (model=%s, max_rounds=%d)",
-                stage, ticket_id[:8], model, max_rounds)
-    return await _run_agent(
-        system=system, user=user, chat_url=chat_url, model=model, headers=headers,
-        owner=owner, workspace=workspace, relevant=relevant, disabled=disabled,
-        max_rounds=max_rounds,
-        grace_task=_GRACE_TASK.get(stage, "Summarize what you accomplished and what's still pending. Be concise."),
-    )
+    live = _LiveProgress(ticket_id, owner, stage, name, max_rounds, model=model)
+    live.start()   # the ticket shows the stage as live from second one
+    try:
+        # First contact with a project folder builds the graph, so the agent
+        # opens its run with a map instead of spending rounds discovering the
+        # layout. It can take minutes on a big tree, so say so on the ticket
+        # rather than letting the stage look idle before its first round.
+        live.note("building the code knowledge graph for the workspace…")
+        await _ensure_code_graph(workspace)
+        live.note("")
+
+        system = CORE_PREAMBLE[stage] + ("\n\n" + cfg["system_prompt"].strip() if cfg.get("system_prompt") else "")
+        user = _build_user_message(stage, snap, workspace, feedback)
+        user += _skills_context(stage, snap.get("skills") or [], owner)
+        relevant, disabled = _compute_tools(stage)
+
+        tool_timeout = _stage_seconds(stage, "tool_timeout", _STAGE_TOOL_TIMEOUT)
+
+        logger.info("ticket_pipeline: running %s on ticket %s (model=%s, max_rounds=%d, tool_timeout=%.0fs)",
+                    stage, ticket_id[:8], model, max_rounds, tool_timeout)
+        return await _run_agent(
+            system=system, user=user, chat_url=chat_url, model=model, headers=headers,
+            owner=owner, workspace=workspace, relevant=relevant, disabled=disabled,
+            max_rounds=max_rounds,
+            grace_task=_GRACE_TASK.get(stage, "Summarize what you accomplished and what's still pending. Be concise."),
+            tool_timeout=tool_timeout,
+            live=live,
+        )
+    finally:
+        # The stage is over either way — leaving the last "running bash…"
+        # snapshot behind would show a finished ticket as still working, and a
+        # leaked heartbeat would keep writing to a ticket nobody is working on.
+        live.stop()
+        _clear_live(ticket_id, owner)
 
 
 # ── Orchestration ────────────────────────────────────────────────────────────
@@ -1326,8 +1529,28 @@ async def _drive(ticket_id: str, owner: Optional[str]) -> None:
         if stage == "coder" and cfg.get("enabled"):
             _move(ticket_id, owner, "Working", name)
 
+        # Wall-clock backstop. The per-tool cap catches the usual culprit (a
+        # command that never returns), but a stage can also wedge somewhere
+        # with no timeout of its own — and an unattended pipeline that hangs
+        # is indistinguishable from one that is working. Bound it, so it
+        # always ends with a comment saying what happened.
+        budget = _stage_seconds(stage, "max_seconds", _STAGE_MAX_SECONDS.get(stage, 3600.0))
         try:
-            result = await _run_stage(stage, ticket_id, owner, feedback=feedback)
+            result = await asyncio.wait_for(
+                _run_stage(stage, ticket_id, owner, feedback=feedback), timeout=budget)
+        except asyncio.TimeoutError:
+            _clear_live(ticket_id, owner)
+            logger.warning("ticket_pipeline: stage %s on ticket %s exceeded %.0fs — aborted",
+                           stage, ticket_id[:8], budget)
+            _post_comment(
+                ticket_id, "System",
+                f"⏱️ Stage '{name}' was still running after {budget / 60:.0f} min and was aborted — "
+                "it is almost certainly stuck, not slow. Whatever it wrote to the workspace is still "
+                "there. Check the last activity on this ticket, then re-assign to AI; raise the limit "
+                f"in Settings → Ticket AI Agents → {name} → max_seconds if the work genuinely needs "
+                "longer.")
+            _update_state(ticket_id, owner, status="error", stage=None)
+            return
         except RuntimeError as e:
             msg = str(e)
             if msg == "__disabled__":
@@ -1579,6 +1802,7 @@ async def _run_pipeline(ticket_id: str, owner: Optional[str]) -> None:
         _post_comment(ticket_id, "System", f"⚠️ Pipeline error: {str(e)[:200]} — paused.")
         _update_state(ticket_id, owner, status="error")
     finally:
+        _clear_live(ticket_id, owner)
         async with _active_lock:
             _active.discard(ticket_id)
             _pipeline_tasks.pop(ticket_id, None)

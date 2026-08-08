@@ -274,6 +274,24 @@ function _injectStyles() {
                   border: 1px solid color-mix(in srgb, var(--accent, #8b5cf6) 28%, transparent);
                   background: color-mix(in srgb, var(--accent, #8b5cf6) 6%, transparent); }
   .board-ai-box .board-card-meta { opacity: 0.75; }
+  /* Live activity of the running stage — the ticket's window into the agent. */
+  .board-ai-live { margin-top: 6px; padding: 8px 10px; border-radius: 8px; font-size: 11px;
+                   border: 1px solid color-mix(in srgb, var(--accent, #8b5cf6) 22%, transparent);
+                   background: color-mix(in srgb, var(--fg) 4%, transparent); }
+  .board-ai-live-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
+  .board-ai-live-note { font-size: 11px; opacity: 0.75; font-style: italic; }
+  .board-ai-live-tool { font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 10.5px;
+                        white-space: pre-wrap; word-break: break-word; padding: 5px 7px; border-radius: 6px;
+                        background: color-mix(in srgb, var(--fg) 7%, transparent); }
+  .board-ai-live-tool .cmd { opacity: 0.9; }
+  .board-ai-live-tool .slow { color: var(--warn, #f0ad4e); }
+  .board-ai-live-out { margin-top: 5px; max-height: 140px; overflow: auto; opacity: 0.7;
+                       font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 10px;
+                       white-space: pre-wrap; word-break: break-word; }
+  .board-ai-live-text { margin-top: 6px; max-height: 220px; overflow: auto; white-space: pre-wrap;
+                        word-break: break-word; line-height: 1.45; opacity: 0.9; }
+  .board-ai-live-text.thinking { opacity: 0.55; font-style: italic; }
+  .board-ai-live-label { font-size: 9.5px; text-transform: uppercase; letter-spacing: 0.06em; opacity: 0.45; margin-top: 7px; }
   .board-column-add { margin: 0 9px 9px; }
   .board-add-btn { width: 100%; text-align: left; font-family: inherit; font-size: 12px; padding: 7px 10px; border-radius: 7px;
                    border: 1px dashed color-mix(in srgb, var(--fg) 22%, transparent); background: transparent; color: var(--fg); opacity: 0.7; cursor: pointer; }
@@ -755,6 +773,17 @@ function _plainPreview(s) {
     .trim();
 }
 
+// Everything the live panel renders, in one comparable string. Uses the text
+// LENGTHS rather than the text so a fast-streaming agent doesn't rebuild a
+// multi-kB signature on every poll.
+function _liveSignature(ps) {
+  const l = ps && ps.live;
+  if (!l || typeof l !== 'object') return '';
+  return [l.round || 0, l.tool || '', l.command || '', l.tool_elapsed_s || 0, l.note || '',
+          l.tool_calls || 0, (l.tail || '').length, (l.text || '').length,
+          (l.thinking || '').length, Math.round(Number(l.elapsed_s) || 0)].join('|');
+}
+
 // Compact signature of what the detail view shows. Used to skip no-op
 // re-renders during the AI poll so the open ticket doesn't flicker.
 function _detailSignature(t) {
@@ -766,6 +795,10 @@ function _detailSignature(t) {
     ti: t.title || '', de: t.description || '',
     n: comments.length, lc: last ? (last.id || last.created_at || '') : '',
     ps: ps ? [ps.status || '', ps.stage || ''] : null,
+    // The live panel changes every couple of seconds while a stage runs, and
+    // none of it shows up in the fields above — without this the detail view
+    // short-circuits its repaint and the "live" progress never moves.
+    lv: _liveSignature(ps),
     // Both halves of the skill chip row: the ticket's own skills and the
     // defaults it inherits from its group. Without these, attaching a skill
     // left the signature untouched and _reloadDetail() short-circuited — the
@@ -808,8 +841,12 @@ function _cardHtml(t) {
   const src = t.source === 'agent' ? '<span class="board-card-src" title="created by AI">✦ AI</span>' : '';
   const ps = _pipelineState(t);
   const running = _isAiRunning(t);
+  // Step counter on the card so a stage that is advancing is distinguishable
+  // from one that is wedged, without opening the ticket.
+  const live = running && ps.live && typeof ps.live === 'object' ? ps.live : null;
+  const step = live && live.round ? ` ${live.round}${live.max_rounds ? '/' + live.max_rounds : ''}` : '';
   const aiPill = running
-    ? `<span class="board-ai-pill" title="AI pipeline running"><span class="board-ai-dot"></span>✦ ${_esc(ps.stage || 'AI')}</span>`
+    ? `<span class="board-ai-pill" title="AI pipeline running${live && live.tool ? ' — ' + String(live.tool) : ''}"><span class="board-ai-dot"></span>✦ ${_esc(ps.stage || 'AI')}${_esc(step)}</span>`
     : '';
   return `
     <div class="board-card${running ? ' board-ai-running' : ''}" draggable="true" data-id="${_esc(t.id)}">
@@ -986,6 +1023,8 @@ async function _openDetail(id) {
   modal.addEventListener('mousedown', (e) => { downOnBackdrop = (e.target === modal); });
   modal.addEventListener('click', (e) => { if (e.target === modal && downOnBackdrop) _closeDetail(); });
   _bindDetailEvents(modal, data);
+  // Open on the newest output, same as a live re-render leaves it.
+  modal.querySelectorAll('[data-live-scroll]').forEach(el => { el.scrollTop = el.scrollHeight; });
 }
 
 function _closeDetail() {
@@ -1382,6 +1421,66 @@ function _aiTokensHtml(ps) {
   return `<span class="board-card-meta" title="${_esc(title)}">Σ ${_fmtTok(totalIn)} in / ${_fmtTok(tok.out)} out${costHtml}${effort}</span>`;
 }
 
+// Duration for the live panel: seconds while it's short, m:ss once it matters.
+function _fmtDur(s) {
+  const n = Math.max(0, Math.round(Number(s) || 0));
+  if (n < 60) return n + 's';
+  const m = Math.floor(n / 60);
+  return m < 60 ? `${m}m ${String(n % 60).padStart(2, '0')}s`
+                : `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, '0')}m`;
+}
+
+// Live view of the stage that is running right now — round, current command
+// with its elapsed time and output tail, and the agent's own text as it
+// streams. Without this a stage is invisible until it ends, so a wedged run
+// and a working one look identical for as long as they last.
+function _aiLiveHtml(ps) {
+  const live = ps && ps.live;
+  if (!live || typeof live !== 'object') return '';
+  const parts = [];
+
+  const round = Number(live.round) || 0;
+  const maxRounds = Number(live.max_rounds) || 0;
+  const head = [];
+  if (round) head.push(`<span class="board-card-meta">Step ${round}${maxRounds ? ' / ' + maxRounds : ''}</span>`);
+  if (live.elapsed_s) head.push(`<span class="board-card-meta" title="Time this stage has been running">⏱ ${_fmtDur(live.elapsed_s)}</span>`);
+  if (live.tool_calls) head.push(`<span class="board-card-meta" title="Tool calls in this stage run">⚒ ${_esc(String(live.tool_calls))}</span>`);
+  if (live.model) head.push(`<span class="board-card-meta">${_esc(live.model)}</span>`);
+  if (head.length) parts.push(`<div class="board-ai-live-head">${head.join('')}</div>`);
+
+  if (live.note) parts.push(`<div class="board-ai-live-note">${_esc(live.note)}</div>`);
+
+  if (live.tool) {
+    // A command still running after a couple of minutes is the thing worth
+    // seeing — that is exactly the state that used to be invisible.
+    const secs = Number(live.tool_elapsed_s) || 0;
+    parts.push(
+      `<div class="board-ai-live-tool">` +
+        `<span class="${secs >= 120 ? 'slow' : 'cmd'}">▸ ${_esc(live.tool)}` +
+        (secs ? ` · ${_fmtDur(secs)}` : '') + `</span>\n` +
+        `<span class="cmd">${_esc(String(live.command || '').slice(0, 600))}</span>` +
+        (live.tail ? `<div class="board-ai-live-out" data-live-scroll="out">${_esc(live.tail)}</div>` : '') +
+      `</div>`);
+  } else if (live.tail) {
+    // Tail of the tool that just finished, while the next round spins up.
+    parts.push('<div class="board-ai-live-tool">'
+      + `<div class="board-ai-live-out" data-live-scroll="out">${_esc(live.tail)}</div></div>`);
+  }
+
+  if (live.text) {
+    parts.push('<div class="board-ai-live-label">Agent</div>');
+    parts.push(`<div class="board-ai-live-text" data-live-scroll="text">${_esc(live.text)}</div>`);
+  } else if (live.thinking) {
+    // Only while there is no visible text yet: once the agent starts writing,
+    // its answer is the more useful thing to show.
+    parts.push('<div class="board-ai-live-label">Thinking</div>');
+    parts.push(`<div class="board-ai-live-text thinking" data-live-scroll="thinking">${_esc(live.thinking)}</div>`);
+  }
+
+  if (!parts.length) return '';
+  return `<div class="board-ai-live" id="bd-ai-live">${parts.join('')}</div>`;
+}
+
 function _aiSectionHtml(t) {
   const ps = _pipelineState(t);
   const running = _isAiRunning(t);
@@ -1395,7 +1494,8 @@ function _aiSectionHtml(t) {
         ${tokHtml}
         <span style="flex:1"></span>
         <button class="board-btn" id="bd-stop-ai" title="Stop the AI pipeline for this ticket">⏹ Stop</button>
-      </div>`;
+      </div>
+      ${_aiLiveHtml(ps)}`;
   }
   // Show the assign button for any New ticket that is not currently running —
   // including one whose earlier run was stopped or errored (re-assign).
@@ -2046,6 +2146,11 @@ function _bindDetailEvents(modal, data) {
 
 // Light polling so streamed comments and column changes appear live while the
 // AI pipeline works. Stops automatically once the pipeline is no longer running.
+// Matched to the pipeline's live-progress flush interval (LIVE_FLUSH_INTERVAL_S
+// in src/ticket_pipeline.py) — polling slower than the writer just adds lag to
+// a view whose whole point is being current.
+const AI_POLL_MS = 2000;
+
 function _scheduleAiPoll(id) {
   if (_aiPollTimer) { clearTimeout(_aiPollTimer); _aiPollTimer = null; }
   _aiPollTimer = setTimeout(async () => {
@@ -2054,11 +2159,11 @@ function _scheduleAiPoll(id) {
     await _fetchTickets();
     const changed = await _reloadDetail(id);
     // Only repaint the board when something actually changed, so neither the
-    // board nor the open ticket flickers every 4s.
+    // board nor the open ticket flickers on every tick.
     if (changed && document.getElementById(MODAL_ID)) _renderBoard();
     const t = _tickets.find(x => x.id === id);
     if (_detailId === id && t && _isAiRunning(t)) _scheduleAiPoll(id);
-  }, 4000);
+  }, AI_POLL_MS);
 }
 
 // ---------------------------------------------------------------------------
@@ -2077,9 +2182,13 @@ function _boardSignature() {
     _groups.map(g => [g.name, g.color || '']),
     _tickets.map(t => {
       const ps = _pipelineState(t);
+      // Only the round — not the whole live block. The card shows the step
+      // counter, which changes every few seconds at most; keying the board on
+      // the 2s live flush would repaint every column continuously.
+      const round = ps && ps.live && typeof ps.live === 'object' ? (ps.live.round || 0) : 0;
       return [t.id, t.status, t.position || 0, t.title || '', t.priority || '',
               t.assignee || '', t.group || '', String(t.description || '').slice(0, 200),
-              ps ? [ps.status || '', ps.stage || ''] : null];
+              ps ? [ps.status || '', ps.stage || '', round] : null];
     }),
   ]);
 }
@@ -2129,6 +2238,13 @@ function _captureDetailState(modal) {
     descEditing: !!(dInput && dInput.style.display !== 'none'),
     descFocused: !!(dInput && active === dInput),
     scrollTop: body ? body.scrollTop : 0,
+    // Live panes follow the stream, but only while the user is already at the
+    // bottom — scrolling up to read something must not be undone 2s later.
+    liveAtBottom: Object.fromEntries(
+      [...modal.querySelectorAll('[data-live-scroll]')].map(el => [
+        el.dataset.liveScroll,
+        el.scrollHeight - el.scrollTop - el.clientHeight <= 24,
+      ])),
     // Dragged/resized window position lives as inline styles on the content
     // element, which innerHTML replaces — carry it across the re-render.
     win: content ? {
@@ -2173,6 +2289,11 @@ function _restoreDetailState(modal, st) {
   }
   const body = modal.querySelector('.board-detail-body');
   if (body) body.scrollTop = st.scrollTop;
+  // A pane that is new (no prior entry) starts pinned to its newest output.
+  modal.querySelectorAll('[data-live-scroll]').forEach(el => {
+    const was = st.liveAtBottom ? st.liveAtBottom[el.dataset.liveScroll] : undefined;
+    if (was === undefined || was) el.scrollTop = el.scrollHeight;
+  });
 }
 
 // Returns true if it actually re-rendered (data changed since last render).

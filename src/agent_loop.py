@@ -2712,6 +2712,7 @@ async def stream_agent_loop(
     forced_tools: Optional[Set[str]] = None,
     uploaded_files: Optional[List[Dict]] = None,
     workload: str = "foreground",
+    tool_timeout: float = 0,
     _is_teacher_run: bool = False,
 ) -> AsyncGenerator[str, None]:
     """Streaming agent loop generator.
@@ -2723,6 +2724,14 @@ async def stream_agent_loop(
       - data: {"type": "agent_step", "round": N}            (next round)
       - data: {"type": "metrics", "data": {...}}            (final metrics)
       - data: [DONE]                                        (end)
+
+    ``tool_timeout`` (seconds, 0 = unbounded) caps a SINGLE tool call. It exists
+    for unattended callers: in chat a human watches the stream and can cancel a
+    runaway command, but a background run (the ticket pipeline) has nobody
+    watching, so one hung `bash` — a test suite that never returns, a command
+    waiting on stdin — silently freezes the whole run. On expiry the tool task
+    is cancelled (which kills its subprocess) and the model gets a normal
+    tool result saying so, then keeps going.
     """
 
     mcp_mgr = get_mcp_manager()
@@ -4246,17 +4255,56 @@ async def stream_agent_loop(
                         await _progress_q.put(None)
 
                 _tool_task = asyncio.create_task(_run_tool())
+                # Hard cap for unattended callers (see `tool_timeout` above).
+                _deadline = (time.monotonic() + tool_timeout) if tool_timeout and tool_timeout > 0 else None
+                _tool_timed_out = False
                 try:
                     # Drain progress events as they arrive — block until the
                     # next event OR the tool finishes (sentinel = None).
                     while True:
-                        evt = await _progress_q.get()
+                        if _deadline is None:
+                            evt = await _progress_q.get()
+                        else:
+                            _remaining = _deadline - time.monotonic()
+                            if _remaining <= 0:
+                                _tool_timed_out = True
+                                break
+                            try:
+                                evt = await asyncio.wait_for(_progress_q.get(), timeout=_remaining)
+                            except asyncio.TimeoutError:
+                                _tool_timed_out = True
+                                break
                         if evt is None:
                             break
                         yield (
                             f'data: {json.dumps({"type": "tool_progress", "tool": block.tool_type, "round": round_num, **evt})}\n\n'
                         )
-                    desc, result = await _tool_task
+                    if _tool_timed_out:
+                        # Cancelling propagates into _run_subprocess_streaming,
+                        # whose CancelledError handler kills the child process.
+                        _tool_task.cancel()
+                        try:
+                            await _tool_task
+                        except (asyncio.CancelledError, Exception):
+                            pass
+                        logger.warning(
+                            "Tool '%s' exceeded the %.0fs call timeout in round %s — cancelled",
+                            block.tool_type, tool_timeout, round_num,
+                        )
+                        desc = f"{block.tool_type}: TIMED OUT"
+                        result = {
+                            "error": (
+                                f"{block.tool_type}: no result after {tool_timeout:.0f}s — the call was "
+                                "cancelled and its process killed. It was most likely waiting for input, "
+                                "or is simply too slow to run here. Do NOT retry it unchanged: narrow it "
+                                "(a single test file instead of the whole suite), make it "
+                                "non-interactive, or verify another way and note the limitation."
+                            ),
+                            "exit_code": 124,
+                            "timed_out": True,
+                        }
+                    else:
+                        desc, result = await _tool_task
                 finally:
                     # If the SSE client disconnects (or this generator is
                     # otherwise closed) while we're awaiting a progress event
