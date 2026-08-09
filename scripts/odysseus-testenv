@@ -205,6 +205,23 @@ cmd_pytest() {
         note "changed tests: ${#targets[@]} file(s)"
     fi
 
+    # `tests` is only the fallback target. Appending it unconditionally would
+    # run the whole suite alongside an explicitly named file, and the unrelated
+    # failures that surfaces read as if the named change had caused them. An
+    # argument counts as a target when it resolves to a path in the checkout,
+    # which a pytest option value (`-k some_expr`) never does.
+    local arg has_target=0
+    for arg in ${args[@]+"${args[@]}"}; do
+        [[ $arg == -* ]] && continue
+        if [[ -e $CLONE/$arg || -e $arg ]]; then has_target=1; break; fi
+    done
+    local final=(${args[@]+"${args[@]}"})
+    if ((${#targets[@]})); then
+        final+=("${targets[@]}")
+    elif ((!has_target)); then
+        final+=(tests)
+    fi
+
     note "pytest in $image (source: $CLONE, memory $MEM, network $network)"
     docker run --rm --init \
         --network "$network" \
@@ -213,7 +230,7 @@ cmd_pytest() {
         --env HOME=/tmp --env PYTHONDONTWRITEBYTECODE=1 \
         --volume "$CLONE:/app" --workdir /app \
         --entrypoint python "$image" \
-        -m pytest -p no:cacheprovider "${args[@]}" "${targets[@]:-tests}"
+        -m pytest -p no:cacheprovider "${final[@]}"
 }
 
 cmd_up() {
