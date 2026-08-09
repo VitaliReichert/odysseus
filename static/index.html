@@ -366,6 +366,31 @@
               <button id="add-skill-btn" class="confirm-btn confirm-btn-primary">Add Skill</button>
             </div>
           </div>
+          <div class="admin-card">
+            <div style="display:flex;align-items:baseline;gap:8px;margin-bottom:2px;">
+              <h2 style="margin:0;padding:0;line-height:1;"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px;margin-right:6px;color:var(--accent, var(--red));"><path d="M12 2 2 7l10 5 10-5-10-5Z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>Add Package</h2>
+            </div>
+            <p class="memory-desc doclib-desc" style="margin-top:6px;">Install a Python package with pip &mdash; name, version spec (<code>graphify==1.2</code>), or a <code>git+https://…</code> URL. Same as setting <code>ODYSSEUS_EXTRA_PIP_PACKAGES</code>, but from the GUI &mdash; no <code>.env</code> edit or restart needed.</p>
+            <div class="memory-add-row" style="margin-top:6px;margin-bottom:10px;">
+              <div class="skill-ph-wrap" style="flex:1;min-width:0;">
+                <input type="text" id="new-package-target" placeholder=" " class="memory-add-input skill-hint-input" aria-label="Package name or URL" />
+                <span class="skill-rich-ph"><span class="k">Package</span> — e.g. “graphify” or “git+https://github.com/org/repo”</span>
+              </div>
+              <button type="button" id="add-package-btn" class="theme-io-btn" title="Install package" style="flex:none;height:28px;font-size:12px;"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px;margin-right:4px;" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="16"/><line x1="8" y1="12" x2="16" y2="12"/></svg>Install</button>
+            </div>
+            <div id="packages-list" class="memory-list" style="margin-top:4px;"></div>
+            <div style="margin-top:10px;border-top:1px solid var(--border);padding-top:8px;">
+              <button type="button" id="packages-installed-toggle" class="memory-toolbar-btn" aria-expanded="false" style="width:100%;justify-content:space-between;display:flex;align-items:center;">
+                <span>Installed packages <span id="packages-installed-count" class="memory-count" style="font-size:0.85em;opacity:0.6;font-weight:normal;margin-left:4px;"></span></span>
+                <svg class="packages-installed-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+              </button>
+              <div id="packages-installed-panel" class="hidden" style="margin-top:8px;">
+                <p class="memory-desc doclib-desc" style="margin:0 0 6px;">Everything currently importable in this environment (<code>pip list</code>) &mdash; not just what was added here.</p>
+                <input type="text" id="packages-installed-search" placeholder="Search installed packages…" class="memory-search-input" aria-label="Search installed packages" style="margin-bottom:6px;" />
+                <div id="packages-installed-list" class="memory-list" style="max-height:260px;overflow-y:auto;"></div>
+              </div>
+            </div>
+          </div>
         </div>
         <!-- ── Skills tab ── -->
         <div class="memory-tab-panel hidden" data-memory-panel="skills">
@@ -2555,6 +2580,7 @@
 <script type="module" src="/static/js/sessions.js"></script>
 <script type="module" src="/static/js/memory.js"></script>
 <script type="module" src="/static/js/skills.js"></script>
+<script type="module" src="/static/js/packages.js"></script>
 <script type="module" src="/static/js/tourHints.js"></script>
 <script type="module" src="/static/js/tourAutoplay.js"></script>
 <script type="module" src="/static/js/fileHandler.js"></script>

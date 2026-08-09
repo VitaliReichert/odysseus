@@ -169,6 +169,46 @@ def create_env():
         print("  [warn] .env.example not found — create .env manually")
 
 
+def normalize_pip_target(target):
+    """Turn a plain GitHub repo URL into a pip-installable VCS URL.
+
+    `pip install https://github.com/<org>/<repo>` fails — pip needs the
+    `git+` scheme to know it's a VCS checkout, not a downloadable archive.
+    Bare github.com (and gitlab.com) HTTPS URLs are rewritten to `git+<url>`;
+    anything already prefixed (git+..., a plain package name, a version
+    spec like "package==1.0") is left untouched.
+
+    Shared with services/packages.py: the GUI "Packages" panel (Brain -> Add
+    -> Packages) is the native-GUI replacement for what used to be a
+    .env-only `ODYSSEUS_EXTRA_PIP_PACKAGES` variable, and reuses this helper
+    (and `_pip_install_target_cmd` below) instead of duplicating the logic.
+    """
+    lower = target.lower()
+    if lower.startswith(("git+", "hg+", "svn+", "bzr+")):
+        return target
+    if lower.startswith("https://github.com/") or lower.startswith("https://gitlab.com/"):
+        return f"git+{target}"
+    return target
+
+
+def _pip_install_target_cmd(target):
+    """Build the `pip install` argv for `target`, venv-aware.
+
+    `--user` is what Cookbook installs use (see routes/cookbook_helpers.py:
+    `_pip_install_fallback_chain`) so extras land in the same place — but pip
+    *rejects* `--user` when running inside a virtualenv ("User site-packages
+    are not visible in this virtualenv"), which is exactly how native/host
+    installs run this script (see start-macos.sh / venv/bin/python). Mirror
+    Cookbook's `sys.prefix != sys.base_prefix` venv check: install straight
+    into the venv (no --user) when inside one, --user otherwise (matches
+    Docker/system-Python runs, which have no venv to install into).
+    """
+    in_venv = sys.prefix != sys.base_prefix
+    if in_venv:
+        return [sys.executable, "-m", "pip", "install", target]
+    return [sys.executable, "-m", "pip", "install", "--user", target]
+
+
 def check_deps():
     """Check for common missing dependencies."""
     missing = []

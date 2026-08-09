@@ -34,6 +34,9 @@ BG_JOBS_FILE = os.path.join(DATA_DIR, "bg_jobs.json")
 VAULT_FILE = os.path.join(DATA_DIR, "vault.json")
 TIDY_CALENDAR_STATE_FILE = os.path.join(DATA_DIR, "tidy_calendar_state.json")
 SKILLS_FILE = os.path.join(DATA_DIR, "skills.json")
+# Registry of pip packages installed via the Brain → Add → Packages GUI
+# panel (the native-GUI equivalent of ODYSSEUS_EXTRA_PIP_PACKAGES in .env).
+PACKAGES_FILE = os.path.join(DATA_DIR, "packages.json")
 APP_DB = os.path.join(DATA_DIR, "app.db")
 SCHEDULED_EMAILS_DB = os.path.join(DATA_DIR, "scheduled_emails.db")
 EMAIL_CACHE_DB = os.path.join(DATA_DIR, "email_cache.db")
