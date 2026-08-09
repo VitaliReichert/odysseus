@@ -37,6 +37,9 @@ workspace/
 data-testenv/
 logs-testenv/
 workspace-testenv/
+# Per-workspace scratch notes the ticket-AI keeps between stages
+# (NOTES_FILENAME in src/ticket_pipeline.py) — workspace state, not source
+.ticket-notes.md
 *.log
 *.db
 *.sqlite
