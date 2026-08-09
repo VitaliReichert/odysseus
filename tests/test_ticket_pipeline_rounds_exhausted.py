@@ -167,7 +167,9 @@ def test_capped_reviewer_pass_does_not_close_the_ticket(all_stages, monkeypatch)
 
     joined = "\n".join(_bodies(tid))
     assert "Review passed" not in joined
-    assert "not trustworthy" in joined
+    # One message now covers every capped verdict, not just PASS — see
+    # tests/test_ticket_pipeline_respec_deadlock.py for the other three.
+    assert "ran out of steps" in joined and "not a verdict" in joined
     assert _ticket(tid).status == "Reviewable"
     assert tp._get_state(tid, None).get("status") == "error"
 

@@ -276,6 +276,28 @@ CORE_PREAMBLE = {
     ),
 }
 
+# Appended to the reviewer's system prompt when the Formulator stage is OFF.
+#
+# With no Formulator the ticket description is never rewritten into a spec — it
+# stays the user's own prose, which legitimately has no "Acceptance criteria"
+# section. The reviewer preamble defines RESPEC as exactly that condition ("no
+# verifiable acceptance criteria"), so an honest reviewer returns RESPEC on
+# every such ticket, forever. And RESPEC is unactionable here: the routing
+# sends the ticket to the disabled Formulator, _skip_stage quietly forwards it
+# to the coder with the description UNCHANGED, and the next review reaches the
+# same verdict — the ticket cycles until the retry counters run out and it
+# parks as "check manually". Removing the verdict at the source is the fix;
+# the routing guard below is the belt-and-braces half.
+_REVIEWER_NO_FORMULATOR_NOTE = (
+    "\n\nPIPELINE FACT — THERE IS NO FORMULATOR IN THIS RUN. The 'Specification' you are given is the "
+    "ticket exactly as a human wrote it: prose, often informal, with no explicit acceptance-criteria "
+    "section and no fixed structure. That is EXPECTED and is NOT a defect — do not judge the text. "
+    "Derive the acceptance criteria yourself from the ticket's evident intent, state them in your "
+    "review, and judge the IMPLEMENTATION against them.\n"
+    "VERDICT: RESPEC IS DISABLED for this run — there is no Formulator to act on it, so it would only "
+    "send the ticket in a circle. Never emit it. Use only PASS, FAIL or CHANGES."
+)
+
 # Stage-specific "out of steps" instruction for the grace-summary fallback in
 # _run_agent. The generic "summarize what you accomplished" is wrong for two
 # stages: the formulator's answer becomes the ticket description verbatim (a
@@ -854,6 +876,19 @@ def _build_user_message(stage: str, snap: Dict, workspace: Optional[str], feedba
         f"Workspace directory to inspect/test: {workspace}{group_note}{_comments_block(snap)}\n\n"
         "Verify the spec was met exactly, then give your VERDICT (and any EXTRA ideas)."
     )
+
+
+def _stage_system_prompt(stage: str, cfg: Dict) -> str:
+    """Fixed core preamble + the operator's editable prompt for ``stage``.
+
+    Caveats about the *shape of this pipeline run* are appended last, after the
+    operator's text, so a hand-edited stage prompt can refine the role but not
+    re-enable a route the run has no stage for.
+    """
+    system = CORE_PREAMBLE[stage] + ("\n\n" + cfg["system_prompt"].strip() if cfg.get("system_prompt") else "")
+    if stage == "reviewer" and not get_stage_config("formulator").get("enabled"):
+        system += _REVIEWER_NO_FORMULATOR_NOTE
+    return system
 
 
 def _compute_tools(stage: str) -> Tuple[Set[str], Set[str]]:
@@ -1485,7 +1520,7 @@ async def _run_stage(stage: str, ticket_id: str, owner: Optional[str],
         await _ensure_code_graph(workspace)
         live.note("")
 
-        system = CORE_PREAMBLE[stage] + ("\n\n" + cfg["system_prompt"].strip() if cfg.get("system_prompt") else "")
+        system = _stage_system_prompt(stage, cfg)
         user = _build_user_message(stage, snap, workspace, feedback)
         user += _skills_context(stage, snap.get("skills") or [], owner)
         relevant, disabled = _compute_tools(stage)
@@ -1693,6 +1728,25 @@ async def _drive(ticket_id: str, owner: Optional[str]) -> None:
                     stage = None
                     continue
             verdict, extras = _parse_verdict(text)
+            # A reviewer that hit its round cap never finished looking, so NONE
+            # of its verdicts is a judgement — not just its PASS. This used to
+            # guard PASS only, which left the damaging half unguarded: a
+            # truncated FAIL/CHANGES/RESPEC sent the ticket back for a full
+            # coder (or formulator) run on evidence the reviewer itself says it
+            # never gathered — "I exhausted my step budget ... I therefore have
+            # no evidence" — and the next review, capped the same way, said the
+            # same thing. Park once, with the reason, and let a human decide.
+            # Extras are skipped too: half-finished reviews spawn junk tickets.
+            if exhausted:
+                _post_comment(
+                    ticket_id, name,
+                    f"⚠️ The Reviewer ran out of steps before finishing its review, so its "
+                    f"'{verdict}' is not a verdict — the ticket stays in Reviewable instead of "
+                    "being sent round again. Raise the round cap (Settings → Ticket AI Agents → "
+                    "Reviewer → max_rounds) or review by hand.\n" + _full(text), meta=meta)
+                _update_state(ticket_id, owner, status="error", stage=None)
+                stage = None
+                continue
             # File child tickets for extra ideas — they NEVER run automatically;
             # the user reviews each one and starts it via "Assign to AI".
             parent_snap = (_ticket_snapshot(ticket_id, owner) or {}) if extras else {}
@@ -1705,23 +1759,30 @@ async def _drive(ticket_id: str, owner: Optional[str]) -> None:
                               f"➕ Extra idea → new ticket in New (assign it to the AI manually to run it): {extra}")
 
             if verdict == "PASS":
-                # A reviewer that ran out of rounds never finished looking, so
-                # its PASS is an artefact of the cap, not a judgement. Park it
-                # in Reviewable for a human rather than auto-closing the ticket.
-                if exhausted:
-                    _post_comment(ticket_id, name,
-                                  "⚠️ The Reviewer ran out of steps before finishing its review — its PASS is "
-                                  "not trustworthy, so the ticket stays in Reviewable. Raise the round cap "
-                                  "(Settings → Ticket AI Agents → Reviewer → max_rounds) or review by hand.\n"
-                                  + _full(text), meta=meta)
-                    _update_state(ticket_id, owner, status="error", stage=None)
-                    stage = None
-                    continue
                 _post_comment(ticket_id, name, "✅ Review passed – specification met. → Done\n" + _full(text), meta=meta)
                 _move(ticket_id, owner, "Done", name)
                 _update_state(ticket_id, owner, status="done", stage=None)
                 stage = None
             elif verdict == "RESPEC":
+                # RESPEC only means anything if there IS a Formulator to act on
+                # it. With the stage disabled the routing below would hand the
+                # ticket to _skip_stage, which forwards it to the coder with the
+                # description untouched — so the next review repeats this
+                # verdict verbatim and the ticket ping-pongs until the counters
+                # run out. The reviewer is told not to emit RESPEC in that case
+                # (_REVIEWER_NO_FORMULATOR_NOTE); this catches the model that
+                # emits it anyway, and says what actually needs to change.
+                if not get_stage_config("formulator").get("enabled"):
+                    _post_comment(
+                        ticket_id, name,
+                        "🚧 Review 'RESPEC' – the Reviewer wants the specification rewritten, but the "
+                        "Formulator stage is disabled, so nothing can rewrite it and another coder run "
+                        "would change nothing. The ticket stays in Reviewable.\n"
+                        "Fix: enable Settings → Ticket AI Agents → Formulator, or write the ticket with "
+                        "explicit acceptance criteria yourself.\n" + _full(text), meta=meta)
+                    _update_state(ticket_id, owner, status="error", stage=None)
+                    stage = None
+                    continue
                 # The spec itself is unusable — no coder retry can fix that.
                 # Bounce to the Formulator (bounded) with the reviewer's notes,
                 # and give the fresh spec a full set of coder attempts.
