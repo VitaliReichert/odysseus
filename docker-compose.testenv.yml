@@ -1,0 +1,83 @@
+# docker-compose.testenv.yml — throwaway review stack for a SECOND checkout.
+#
+# Entry point is scripts/odysseus-testenv, which wires up the project name, the
+# host paths and the port; this file is only the compose half of it. Run it by
+# hand and you get the defaults documented below:
+#
+#   docker compose -p odysseus-testenv --project-directory <clone> \
+#       -f <clone>/docker-compose.yml -f docker-compose.testenv.yml up -d
+#
+# WHY THIS EXISTS
+#   The ticket-AI pipeline writes code into a second clone whose directory is
+#   also called "odysseus", so a plain `docker compose up` in there derives the
+#   SAME project name as the live stack — compose then recreates the live
+#   containers from the clone's config instead of starting a stack of its own.
+#   You end up editing one checkout and restarting the other.
+#
+#   Layered on the clone's own docker-compose.yml (which uses `build: .`, not
+#   the registry image, so the code under review is what actually runs), this
+#   file makes the second stack disjoint from live on every axis compose has:
+#
+#     project     odysseus-testenv                   live: odysseus
+#     containers  odysseus-testenv-*                 live: odysseus-*
+#     network     odysseus-testenv_default
+#     volumes     odysseus-testenv_{searxng-data,chromadb-data,ntfy-cache}
+#     image       odysseus-testenv-odysseus          live: the GitLab tag
+#     host paths  data-testenv/ logs-testenv/ workspace-testenv/  (via the script)
+#
+#   There is no cloudflared here (it lives in docker-compose-images.yaml only),
+#   so a review stack is never reachable from outside the host.
+
+services:
+  odysseus:
+    # Replaced, not merged: compose appends port entries, so without !override
+    # the review stack would try to publish the live stack's 7000 as well.
+    ports: !override
+      - "${TESTENV_APP_BIND:-0.0.0.0}:${TESTENV_APP_PORT:-7100}:7000"
+    # LAN-reachable by choice, so the change can be clicked through from another
+    # machine. That means unreviewed code — and, after `odysseus-testenv seed`, a
+    # copy of live data — behind nothing but the admin password: keep the stack
+    # up only while you are reviewing. `odysseus-testenv up --local` (or
+    # TESTENV_APP_BIND=127.0.0.1) confines it to this host again.
+    # Still not ${APP_BIND}: the review stack's exposure is decided here, not by
+    # whatever a clone happens to carry in its .env.
+    restart: !override "no"
+    environment:
+      # A review stack must not poll IMAP or fire scheduled tasks. Seeded from
+      # live data it holds real mail accounts and real webhooks, and two stacks
+      # polling the same mailbox both mark mail read and send real messages.
+      ODYSSEUS_INPROCESS_POLLERS: "0"
+      ODYSSEUS_INPROCESS_TASKS: "0"
+      # Log in as ODYSSEUS_ADMIN_USER / ODYSSEUS_ADMIN_PASSWORD from the clone's
+      # .env; on a fresh data dir the entrypoint creates that admin. Note that
+      # LOCALHOST_BYPASS cannot help here: behind Docker the app sees the bridge
+      # gateway (172.x.0.1) as the client, never 127.0.0.1, so _is_trusted_loopback
+      # is false for every browser request.
+      SECURE_COOKIES: "false"
+      # The script computes this (it adds the LAN origin for `up --lan`); the
+      # literal fallback is for running compose by hand on the default port.
+      ALLOWED_ORIGINS: "${TESTENV_ALLOWED_ORIGINS:-http://127.0.0.1:7100,http://localhost:7100}"
+      # Stage stats on ticket comments: this stack exists to be inspected.
+      ODYSSEUS_TICKET_DEBUG_STATS: "${TESTENV_TICKET_DEBUG_STATS:-1}"
+
+  code-server:
+    restart: !override "no"
+
+  # The sidecars are dropped from the host network rather than remapped:
+  # 8080 / 8091 / 8100 belong to the live stack, and nothing outside this
+  # compose network needs them — the app reaches them by service name.
+  chromadb:
+    ports: !reset null
+    restart: !override "no"
+
+  searxng:
+    ports: !reset null
+    restart: !override "no"
+    environment:
+      SEARXNG_BASE_URL: "http://searxng:8080/"
+
+  ntfy:
+    ports: !reset null
+    restart: !override "no"
+    environment:
+      NTFY_BASE_URL: "http://ntfy"

@@ -32,6 +32,11 @@ logs/
 # Ticket-AI agent workspace (docker-compose default bind mount,
 # ${APP_WORKSPACE_DIR:-./workspace}) — agent-generated code, never committed
 workspace/
+# Review stack (scripts/odysseus-testenv): its own data/logs/workspace so a
+# second checkout can run beside the live stack without sharing state
+data-testenv/
+logs-testenv/
+workspace-testenv/
 *.log
 *.db
 *.sqlite

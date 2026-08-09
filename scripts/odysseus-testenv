@@ -1,0 +1,347 @@
+#!/usr/bin/env bash
+#
+# odysseus-testenv — check over a SECOND checkout (the ticket-AI's workspace
+# clone) without disturbing the live stack.
+#
+# Both checkouts live in a directory called "odysseus", so compose derives the
+# same project name for both and `docker compose up` in the clone recreates the
+# LIVE containers from the clone's config — which is why the changes never show
+# up where you expect them. Everything here runs under its own project name,
+# its own network, its own volumes and its own host paths.
+#
+# Two levels, cheapest first:
+#
+#   odysseus-testenv pytest --changed   # ~seconds: the clone's tests, no build
+#   odysseus-testenv pytest             # the whole suite, memory-capped
+#   odysseus-testenv up --build         # the clone as a real stack on :7100
+#
+# `pytest` mounts the clone over /app of an existing image, so there is nothing
+# to rebuild, no port to publish and no state to share. `up` builds the clone's
+# own Dockerfile into a separate image and starts a full second stack (see
+# docker-compose.testenv.yml for what is isolated and how).
+#
+# COMMANDS
+#   pytest [--changed] [--net] [pytest args...]
+#                     --changed: only test files this clone has touched vs HEAD
+#                     --net:     give the container a network (default: none)
+#   up [--build] [--lean] [--local] [compose args...]
+#                     --build:   rebuild the image from the clone first
+#                     --lean:    app + editor only, no searxng/chroma/ntfy
+#                     --local:   loopback only, i.e. NOT reachable from the
+#                                network (the default publishes on 0.0.0.0 so a
+#                                second machine can open the review stack)
+#   down [--wipe]     stop; --wipe also drops volumes and the testenv dirs
+#   ps | logs [args...] | shell | url
+#   seed [--yes]      copy live's data dir into the review stack's data dir
+#
+# ENVIRONMENT
+#   TESTENV_DIR       clone to review      (default ../odysseus-workspace/odysseus)
+#   TESTENV_APP_PORT  published app port   (default 7100)
+#   TESTENV_PROJECT   compose project name (default odysseus-testenv)
+#   TESTENV_IMAGE     image for `pytest`   (default: review image, else live's)
+#   TESTENV_APP_BIND  host interface       (default 0.0.0.0 — LAN-reachable;
+#                                          --local or 127.0.0.1 keeps it here)
+#   TESTENV_LAN_IP    address to advertise (default: this host's primary IP)
+#   TESTENV_MEM       pytest memory cap    (default 4g — a runaway test dies
+#                                          in the container, not on your desktop)
+set -euo pipefail
+
+SELF=$(basename "$0")
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+LIVE_DIR=$(cd -- "$SCRIPT_DIR/.." && pwd)
+OVERRIDE="$LIVE_DIR/docker-compose.testenv.yml"
+
+CLONE=${TESTENV_DIR:-$LIVE_DIR/../odysseus-workspace/odysseus}
+PROJECT=${TESTENV_PROJECT:-odysseus-testenv}
+APP_PORT=${TESTENV_APP_PORT:-7100}
+MEM=${TESTENV_MEM:-4g}
+LIVE_PROJECT=${LIVE_PROJECT:-$(basename "$LIVE_DIR")}
+
+die() { printf '%s: %s\n' "$SELF" "$*" >&2; exit 1; }
+note() { printf '\033[36m==>\033[0m %s\n' "$*" >&2; }
+warn() { printf '\033[33m warn\033[0m %s\n' "$*" >&2; }
+
+[[ -f $OVERRIDE ]] || die "missing $OVERRIDE"
+[[ -d $CLONE ]] || die "clone not found: $CLONE (set TESTENV_DIR)"
+CLONE=$(cd -- "$CLONE" && pwd)
+[[ -f $CLONE/docker-compose.yml ]] || die "no docker-compose.yml in $CLONE"
+
+# Starting a stack from the live checkout, or seeding data into it, would fight
+# the running instance over its own data dir. `pytest` is fine there: it runs in
+# a throwaway container with no ports and no state of its own, which is how the
+# live checkout gets verified after a merge.
+refuse_live_checkout() {
+    [[ $CLONE != "$LIVE_DIR" ]] || die "refusing to '$1' the live checkout ($LIVE_DIR)"
+}
+
+DATA_DIR="$CLONE/data-testenv"
+LOGS_DIR="$CLONE/logs-testenv"
+WORK_DIR="$CLONE/workspace-testenv"
+
+# Exported, so they win over the clone's own .env (compose precedence:
+# shell environment > .env file > compose default).
+export APP_DATA_DIR="$DATA_DIR"
+export APP_LOGS_DIR="$LOGS_DIR"
+export APP_WORKSPACE_DIR="$WORK_DIR"
+export TESTENV_APP_PORT="$APP_PORT"
+export TESTENV_APP_BIND=${TESTENV_APP_BIND:-0.0.0.0}
+
+lan_ip() {
+    printf '%s\n' "${TESTENV_LAN_IP:-$(ip route get 1.1.1.1 2>/dev/null | awk '{print $7; exit}')}"
+}
+
+# Read KEY from an env file. sed, not grep: under `set -euo pipefail` a grep
+# with no match makes the whole assignment fail and the script exit silently.
+env_value() { # file key
+    [[ -f $1 ]] || return 0
+    sed -n "s/^$2=//p" "$1" | tail -1 | tr -d '"'"'"' \r'
+}
+
+# Copying out of a directory the live stack is writing to: 24 (source files
+# vanished) and 23 (partial — a socket, or a cache file replaced mid-read) are
+# normal here and must not abort the seed. Anything else is a real failure.
+sync_tree() {
+    local rc=0
+    rsync "$@" || rc=$?
+    case $rc in
+        0 | 23 | 24) return 0 ;;
+        *) die "rsync failed (exit $rc)" ;;
+    esac
+}
+
+# Same-origin browsing needs no CORS entry, but anything that does send an
+# Origin header (a fetch from a saved page, an embedded panel) is rejected
+# without one — so the advertised address has to be in here too.
+compute_origins() {
+    TESTENV_ALLOWED_ORIGINS="http://127.0.0.1:$APP_PORT,http://localhost:$APP_PORT"
+    if [[ $TESTENV_APP_BIND != 127.0.0.1 ]]; then
+        local ip; ip=$(lan_ip)
+        [[ -n $ip ]] && TESTENV_ALLOWED_ORIGINS+=",http://$ip:$APP_PORT"
+    fi
+    export TESTENV_ALLOWED_ORIGINS
+}
+compute_origins
+
+dc() {
+    docker compose \
+        --project-name "$PROJECT" \
+        --project-directory "$CLONE" \
+        --file "$CLONE/docker-compose.yml" \
+        --file "$OVERRIDE" \
+        "$@"
+}
+
+# Bind mounts the daemon would otherwise create as root, plus the paths the
+# entrypoint expects to already be writable.
+ensure_paths() {
+    mkdir -p "$DATA_DIR"/{ssh,huggingface,local,vscode} "$LOGS_DIR" "$WORK_DIR"
+    ensure_git_exclude
+}
+
+# The clone is a working checkout the AI commits from: keep the review stack's
+# host dirs out of its `git status` without waiting for a .gitignore to land.
+ensure_git_exclude() {
+    local gitdir exclude
+    gitdir=$(git -C "$CLONE" rev-parse --absolute-git-dir 2>/dev/null) || return 0
+    exclude="$gitdir/info/exclude"
+    mkdir -p "$(dirname "$exclude")"
+    local entry
+    for entry in data-testenv/ logs-testenv/ workspace-testenv/; do
+        grep -qxF "$entry" "$exclude" 2>/dev/null || printf '%s\n' "$entry" >>"$exclude"
+    done
+}
+
+live_container() {
+    docker ps -q \
+        --filter "label=com.docker.compose.project=$LIVE_PROJECT" \
+        --filter "label=com.docker.compose.service=odysseus" | head -1
+}
+
+# Image for the throwaway pytest container. Prefer one built from the clone (it
+# has whatever dependencies the change added), else the live image — the clone's
+# source is mounted over /app either way, so only site-packages come from it.
+resolve_image() {
+    if [[ -n ${TESTENV_IMAGE:-} ]]; then printf '%s\n' "$TESTENV_IMAGE"; return; fi
+    local built="${PROJECT}-odysseus"
+    if docker image inspect "$built" >/dev/null 2>&1; then printf '%s\n' "$built"; return; fi
+    local repo tag
+    repo=$(env_value "$LIVE_DIR/.env" ODYSSEUS_IMAGE)
+    tag=$(env_value "$LIVE_DIR/.env" ODYSSEUS_IMAGE_TAG)
+    if [[ -n $repo ]] && docker image inspect "$repo:${tag:-latest}" >/dev/null 2>&1; then
+        printf '%s\n' "$repo:${tag:-latest}"; return
+    fi
+    die "no image to test with — run '$SELF up --build' once, or set TESTENV_IMAGE"
+}
+
+cmd_pytest() {
+    local only_changed=0 network=none targets=() args=()
+    while (($#)); do
+        case $1 in
+            --changed) only_changed=1 ;;
+            --net) network=bridge ;;
+            *) args+=("$1") ;;
+        esac
+        shift
+    done
+
+    local image; image=$(resolve_image)
+
+    # An added dependency is invisible until the image is rebuilt, and shows up
+    # as a bare ImportError that looks like a broken change. Say so up front.
+    if ! docker run --rm --entrypoint cat "$image" /app/requirements.txt 2>/dev/null \
+            | diff -q - "$CLONE/requirements.txt" >/dev/null 2>&1; then
+        warn "requirements.txt differs from $image — run '$SELF up --build' if imports fail"
+    fi
+
+    if ((only_changed)); then
+        mapfile -t targets < <({
+            git -C "$CLONE" diff --name-only HEAD -- tests
+            git -C "$CLONE" ls-files -o --exclude-standard -- tests
+        } 2>/dev/null | sort -u | grep -E '^tests/test_.*\.py$' || true)
+        if ((${#targets[@]} == 0)); then
+            note "no changed test files in $CLONE — nothing to run"
+            return 0
+        fi
+        note "changed tests: ${#targets[@]} file(s)"
+    fi
+
+    note "pytest in $image (source: $CLONE, memory $MEM, network $network)"
+    docker run --rm --init \
+        --network "$network" \
+        --memory "$MEM" --memory-swap "$MEM" \
+        --user "$(id -u):$(id -g)" \
+        --env HOME=/tmp --env PYTHONDONTWRITEBYTECODE=1 \
+        --volume "$CLONE:/app" --workdir /app \
+        --entrypoint python "$image" \
+        -m pytest -p no:cacheprovider "${args[@]}" "${targets[@]:-tests}"
+}
+
+cmd_up() {
+    local build=0 lean=0 rest=()
+    while (($#)); do
+        case $1 in
+            --build) build=1 ;;
+            --lean) lean=1 ;;
+            --lan) export TESTENV_APP_BIND=0.0.0.0 ;;
+            --local) export TESTENV_APP_BIND=127.0.0.1 ;;
+            *) rest+=("$1") ;;
+        esac
+        shift
+    done
+    compute_origins
+
+    refuse_live_checkout up
+    ensure_paths
+    local up=(up --detach --remove-orphans)
+    ((build)) && up+=(--build)
+    ((lean)) && up+=(--no-deps odysseus code-server)
+    note "starting $PROJECT from $CLONE"
+    dc "${up[@]}" "${rest[@]}"
+    note "app:  http://127.0.0.1:$APP_PORT   (login: admin / ODYSSEUS_ADMIN_PASSWORD from the clone's .env)"
+    if [[ $TESTENV_APP_BIND != 127.0.0.1 ]]; then
+        note "lan:  http://$(lan_ip):$APP_PORT   — anyone on your network can reach this stack"
+    fi
+    note "logs: $SELF logs -f odysseus"
+}
+
+cmd_down() {
+    refuse_live_checkout down
+    local wipe=0
+    [[ ${1:-} == --wipe ]] && wipe=1
+    if ((wipe)); then
+        printf 'This removes the %s volumes and deletes:\n' "$PROJECT" >&2
+        du -sh "$DATA_DIR" "$LOGS_DIR" "$WORK_DIR" 2>/dev/null >&2 || true
+        if [[ ${TESTENV_YES:-} != 1 ]]; then
+            read -r -p "Proceed? [y/N] " reply
+            [[ $reply == [yY]* ]] || die "aborted"
+        fi
+        dc down --volumes --remove-orphans
+        rm -rf "$DATA_DIR" "$LOGS_DIR" "$WORK_DIR"
+        note "wiped"
+    else
+        dc down --remove-orphans
+    fi
+}
+
+cmd_seed() {
+    refuse_live_checkout seed
+    local live_data
+    live_data=$(env_value "$LIVE_DIR/.env" APP_DATA_DIR)
+    live_data=${live_data:-$LIVE_DIR/data}
+    [[ -d $live_data ]] || die "live data dir not found: $live_data"
+    [[ -z $(dc ps --quiet 2>/dev/null) ]] || die "review stack is running — '$SELF down' first"
+
+    if [[ ${1:-} != --yes && ${TESTENV_YES:-} != 1 ]]; then
+        printf 'Copy %s -> %s (replacing it)?\n' "$live_data" "$DATA_DIR" >&2
+        read -r -p "Proceed? [y/N] " reply
+        [[ $reply == [yY]* ]] || die "aborted"
+    fi
+    ensure_paths
+
+    # Caches are large and rebuild themselves; the databases are copied below.
+    # The dot-dirs are the container user's home (HOME=/app/data): pip, npm and
+    # HuggingFace caches, ~840 MB of it here and nothing the review stack needs.
+    # Note that excluded paths are also protected from --delete, so a cache the
+    # review stack builds up itself stays across re-seeds.
+    note "copying live data (skipping caches and databases)"
+    sync_tree -a --delete \
+        --exclude 'huggingface/' --exclude 'local/' --exclude 'fastembed_cache/' \
+        --exclude '.cache/' --exclude '.local/' --exclude '.npm/' \
+        --exclude 'graphify-*/' --exclude 'logs/' \
+        --exclude 'app.db' --exclude 'app.db-wal' --exclude 'app.db-shm' \
+        --exclude 'scheduled_emails.db' --exclude 'scheduled_emails.db-wal' \
+        --exclude 'scheduled_emails.db-shm' \
+        "$live_data/" "$DATA_DIR/"
+
+    # A live stack is mid-write, so `cp app.db` can land a torn file. Run the
+    # snapshot inside the live container: same locks, same WAL, consistent copy.
+    local lc; lc=$(live_container)
+    if [[ -n $lc ]]; then
+        note "snapshotting databases from the running live container"
+        # -i is required: without it docker exec gives python no stdin, the
+        # heredoc is discarded and the snapshot silently does nothing.
+        docker exec -i "$lc" python - <<'PY'
+import os, sqlite3
+os.makedirs("/app/data/.testenv-snapshot", exist_ok=True)
+for name in ("app.db", "scheduled_emails.db"):
+    src = f"/app/data/{name}"
+    if not os.path.exists(src):
+        continue
+    s = sqlite3.connect(src)
+    d = sqlite3.connect(f"/app/data/.testenv-snapshot/{name}")
+    with d:
+        s.backup(d)
+    s.close(); d.close()
+    print("snapshot", name, flush=True)
+PY
+        # Checked explicitly: a snapshot that never ran would otherwise leave
+        # the review stack on its old database and look like a success.
+        [[ -f $live_data/.testenv-snapshot/app.db ]] \
+            || die "database snapshot did not appear in $live_data/.testenv-snapshot"
+        sync_tree -a "$live_data/.testenv-snapshot/" "$DATA_DIR/"
+        docker exec "$lc" rm -rf /app/data/.testenv-snapshot
+    else
+        note "live stack is down — copying databases directly"
+        sync_tree -a "$live_data"/app.db "$live_data"/scheduled_emails.db "$DATA_DIR/"
+    fi
+    # A stale -wal/-shm pair next to a freshly restored database makes SQLite
+    # replay the old log over it; the snapshot is already fully checkpointed.
+    rm -f "$DATA_DIR"/app.db-wal "$DATA_DIR"/app.db-shm \
+          "$DATA_DIR"/scheduled_emails.db-wal "$DATA_DIR"/scheduled_emails.db-shm
+    note "seeded $DATA_DIR ($(du -sh "$DATA_DIR" | cut -f1)) — pollers and the task scheduler stay off"
+}
+
+case ${1:-} in
+    pytest) shift; cmd_pytest "$@" ;;
+    up)     shift; cmd_up "$@" ;;
+    down)   shift; cmd_down "$@" ;;
+    seed)   shift; cmd_seed "$@" ;;
+    ps)     shift; dc ps "$@" ;;
+    logs)   shift; dc logs "${@:---tail=100}" ;;
+    shell)  shift; dc exec odysseus bash ;;
+    url)    printf 'http://127.0.0.1:%s\n' "$APP_PORT" ;;
+    config) shift; dc config "$@" ;;
+    ""|-h|--help|help)
+        sed -n '3,50p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' ;;
+    *) die "unknown command: $1 (try '$SELF --help')" ;;
+esac
