@@ -36,6 +36,10 @@ let _composerStatus = null;
 let _stylesInjected = false;
 let _aiPollTimer = null;
 let _detailSig = null;      // signature of the currently-rendered detail (skip no-op re-renders)
+// The ticket the open dialog currently shows. Detail listeners are bound once
+// and survive the incremental updates, so they must read the ticket from here
+// instead of closing over the data of the render that created them.
+let _detailData = null;     // last rendered detail payload (`lastRenderedTicket`)
 let _livePollTimer = null;  // board-wide live poll (runs while the panel is open)
 let _boardSig = null;       // signature of the last-rendered board (skip no-op repaints)
 // Installed-skill catalog for the ticket picker. Module-level because every
@@ -134,7 +138,7 @@ async function _deleteTicket(id) {
 
 async function _fetchDetail(id) {
   const res = await fetch(`${API_BASE}/api/tickets/${id}`, { credentials: 'same-origin' });
-  if (!res.ok) throw new Error('Failed to load ticket');
+  if (!res.ok) throw new Error('Failed to load ticket (HTTP ' + res.status + ')');
   return await res.json();
 }
 
@@ -149,6 +153,25 @@ async function _addComment(id, body) {
 
 async function _deleteComment(ticketId, commentId) {
   const res = await fetch(`${API_BASE}/api/tickets/${ticketId}/comments/${commentId}`, {
+    method: 'DELETE', credentials: 'same-origin',
+  });
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+}
+
+async function _uploadAttachment(ticketId, file) {
+  const form = new FormData();
+  form.append('file', file);
+  const res = await fetch(`${API_BASE}/api/tickets/${ticketId}/attachments`, {
+    method: 'POST', credentials: 'same-origin', body: form,
+  });
+  let data = {};
+  try { data = await res.json(); } catch (e) { /* empty body */ }
+  if (!res.ok) throw new Error(data.detail || data.error || ('HTTP ' + res.status));
+  return data;
+}
+
+async function _deleteAttachment(ticketId, attachmentId) {
+  const res = await fetch(`${API_BASE}/api/tickets/${ticketId}/attachments/${attachmentId}`, {
     method: 'DELETE', credentials: 'same-origin',
   });
   if (!res.ok) throw new Error('HTTP ' + res.status);
@@ -266,6 +289,12 @@ function _injectStyles() {
   .board-ai-pill { font-size: 10px; padding: 1px 7px; border-radius: 10px; display: inline-flex; align-items: center; gap: 4px;
                    color: var(--accent, #8b5cf6); border: 1px solid color-mix(in srgb, var(--accent, #8b5cf6) 45%, transparent);
                    background: color-mix(in srgb, var(--accent, #8b5cf6) 12%, transparent); }
+  /* "In Queue: 2/5" — the ticket waits in the "Assign to AI" queue. */
+  .queue-badge { display: inline-block; font-size: 10px; font-weight: 600; line-height: 1.5;
+                 padding: 1px 7px; border-radius: 10px; white-space: nowrap;
+                 color: var(--warn, #f0ad4e);
+                 border: 1px solid color-mix(in srgb, var(--warn, #f0ad4e) 45%, transparent);
+                 background: color-mix(in srgb, var(--warn, #f0ad4e) 14%, transparent); }
   .board-card.board-ai-running { border-color: color-mix(in srgb, var(--accent, #8b5cf6) 55%, transparent);
                    box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent, #8b5cf6) 30%, transparent) inset; }
   .board-ai-pill .board-ai-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent, #8b5cf6); animation: board-ai-pulse 1.1s ease-in-out infinite; }
@@ -348,6 +377,18 @@ function _injectStyles() {
   .bd-skill-menu-empty { padding: 7px 8px; font-size: 12px; opacity: 0.5; }
   .board-row { display: flex; gap: 10px; } .board-row > * { flex: 1; }
   .board-section-title { font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; opacity: 0.6; margin-top: 4px; border-top: 1px solid var(--border); padding-top: 10px; }
+  .board-attachments { display: flex; flex-wrap: wrap; gap: 10px; }
+  .board-attachment { position: relative; width: 120px; border: 1px solid var(--border); border-radius: 8px;
+                 padding: 6px; background: color-mix(in srgb, var(--fg) 2%, transparent); }
+  .board-attachment-img { display: block; width: 100%; height: 84px; object-fit: cover; border-radius: 5px;
+                 border: 1px solid var(--border); background: color-mix(in srgb, var(--fg) 4%, transparent); }
+  .board-attachment-meta { display: flex; flex-direction: column; gap: 1px; margin-top: 4px; }
+  .board-attachment-name { font-size: 11px; opacity: 0.85; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .board-attachment-size { font-size: 10px; opacity: 0.5; }
+  .board-attachment-del { position: absolute; top: 4px; right: 4px; border: none; border-radius: 5px;
+                 padding: 1px 5px; cursor: pointer; font-size: 11px; line-height: 1.6;
+                 background: color-mix(in srgb, var(--bg) 70%, transparent); opacity: 0.7; }
+  .board-attachment-del:hover { opacity: 1; background: color-mix(in srgb, var(--red) 18%, var(--bg)); }
   .board-comment { border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; background: color-mix(in srgb, var(--fg) 2%, transparent); }
   .board-comment-head { display: flex; align-items: center; gap: 6px; font-size: 11px; opacity: 0.7; margin-bottom: 3px; }
   .board-comment-author { font-weight: 600; opacity: 0.9; }
@@ -682,7 +723,9 @@ async function refresh() {
 
 function _renderLoading() {
   const cols = document.getElementById('board-columns');
-  if (cols) cols.innerHTML = '<div class="board-empty" style="margin:auto">Loading…</div>';
+  // Not a morph target: the placeholder has nothing in common with the column
+  // markup that replaces it, so the first real render starts from scratch.
+  if (cols) _renderInto(cols, '<div class="board-empty" style="margin:auto">Loading…</div>');
 }
 
 // The group filter select lives in the (static) toolbar; its options follow
@@ -709,6 +752,258 @@ function _matchesGroupFilter(t) {
   if (_groupFilter === null) return true;
   if (_groupFilter === '') return !t.group;
   return String(t.group || '').toLowerCase() === _groupFilter.toLowerCase();
+}
+
+// ---------------------------------------------------------------------------
+// Incremental DOM helpers
+//
+// Every one of these writes to the DOM only when the value it is given
+// actually differs from what is already there. Re-rendering a whole container
+// with innerHTML destroys and recreates its subtree, which resets the scroll
+// position of every scrollable box inside it — that is exactly the bug these
+// exist to avoid. Callers diff the DATA first (against the last rendered
+// ticket) and only then touch a node, so an unchanged refresh performs no DOM
+// write at all.
+// ---------------------------------------------------------------------------
+
+// "Scrolled to the bottom" tolerance in px. A stream that is being followed
+// rarely sits at an exact 0 remainder (sub-pixel layout, a half-rendered
+// line), so anything within this distance counts as "at the end".
+const _FOLLOW_BOTTOM_PX = 20;
+
+function _isAtBottom(el) {
+  if (!el) return false;
+  return el.scrollHeight - el.scrollTop - el.clientHeight <= _FOLLOW_BOTTOM_PX;
+}
+
+// Run `fn` and put the container back where the user had it. Used for the
+// parts that genuinely have to be rebuilt: without this the rebuild silently
+// scrolls the user back to the top mid-read.
+function _keepScroll(el, fn) {
+  if (!el) { fn(); return; }
+  const follow = _isAtBottom(el);
+  const top = el.scrollTop;
+  fn();
+  el.scrollTop = follow ? el.scrollHeight : top;
+}
+
+// A growing text stream (agent output, tool tail). When the new text merely
+// extends the old one, only the delta is appended, so no existing text node is
+// touched and the browser has no reason to move the scrollbar. Follow-bottom:
+// a pane the user had scrolled to the end stays at the end, a pane they had
+// scrolled up in keeps its exact offset even as lines arrive.
+function _setStreamText(el, next) {
+  if (!el) return false;
+  const s = next == null ? '' : String(next);
+  const cur = el.textContent;
+  if (cur === s) return false;
+  const follow = _isAtBottom(el);
+  const top = el.scrollTop;
+  if (s.length > cur.length && s.startsWith(cur)) {
+    el.appendChild(document.createTextNode(s.slice(cur.length)));   // append-only
+  } else {
+    el.textContent = s;
+  }
+  el.scrollTop = follow ? el.scrollHeight : top;
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// _morph — apply a freshly rendered template to the LIVE DOM in place.
+//
+// The rule that makes this safe: an attribute, a text node or a control value
+// is written only when the TEMPLATE's value for it changed since the last
+// render. Anything the running UI put there itself (a drag position, a toggled
+// `display`, a disabled button, the user's half-typed comment) therefore
+// survives, and an update that carries no new information performs no DOM
+// write whatsoever.
+//
+// List children are matched by their stable `data-id`, so existing comments,
+// log rows, attachments and board cards are reused as-is and new ones are
+// inserted around them instead of the whole list being rebuilt.
+// ---------------------------------------------------------------------------
+
+const _tmplAttrs = new WeakMap();   // live el -> attributes as last rendered
+const _tmplText = new WeakMap();    // live leaf -> text as last rendered
+const _tmplValue = new WeakMap();   // live control -> value as last rendered
+const _tmplHtml = new WeakMap();    // live keyed item -> its whole template html
+
+// Subtrees the templates do not own: the skill picker is mounted imperatively
+// and holds the user's query, and an open composer holds a half-typed title.
+function _isProtectedSubtree(el) {
+  if (el.id === 'bd-skill-picker') return true;
+  if (_composerStatus && el.classList && el.classList.contains('board-column-add')
+      && el.dataset && el.dataset.status === _composerStatus) return true;
+  return false;
+}
+
+function _isControl(el) {
+  const n = el.nodeName;
+  return n === 'INPUT' || n === 'TEXTAREA' || n === 'SELECT';
+}
+
+// Record a freshly created subtree as "exactly what the template says", so the
+// next morph diffs against the right baseline.
+function _stamp(el) {
+  const attrs = {};
+  for (const a of el.attributes) attrs[a.name] = a.value;
+  _tmplAttrs.set(el, attrs);
+  if (_isControl(el)) _tmplValue.set(el, el.value);
+  else if (!el.firstElementChild) _tmplText.set(el, el.textContent);
+  for (const c of el.children) _stamp(c);
+}
+
+function _adoptNode(next) {
+  const node = next.cloneNode(true);
+  _stamp(node);
+  return node;
+}
+
+function _morphAttrs(live, next) {
+  const prev = _tmplAttrs.get(live) || {};
+  const now = {};
+  for (const a of next.attributes) {
+    now[a.name] = a.value;
+    // `value`/`selected` are handled through the control path: setting the
+    // attribute on a control the user has touched does nothing in a browser
+    // (the dirty-value flag wins) and would only desync our baseline.
+    if (a.name === 'value' && _isControl(live)) continue;
+    if (prev[a.name] !== a.value) live.setAttribute(a.name, a.value);
+  }
+  for (const name of Object.keys(prev)) {
+    if (!(name in now) && live.hasAttribute(name)) live.removeAttribute(name);
+  }
+  _tmplAttrs.set(live, now);
+}
+
+// A control is overwritten only when the template's value changed AND the
+// control still holds what we last rendered into it — a focused or edited
+// field keeps the user's text and caret.
+function _morphControl(live, next) {
+  const nv = next.value;
+  const prev = _tmplValue.get(live);
+  _tmplValue.set(live, nv);
+  if (prev === nv) return;
+  if (typeof document !== 'undefined' && document.activeElement === live) return;
+  if (prev !== undefined && live.value !== prev) return;   // unsaved user edit
+  if (live.value !== nv) live.value = nv;
+}
+
+function _morph(live, next) {
+  if (live.nodeName !== next.nodeName) {
+    const node = _adoptNode(next);
+    live.replaceWith(node);
+    return node;
+  }
+  _morphAttrs(live, next);
+
+  if (live.nodeName === 'SELECT') {
+    _morphChildren(live, next);      // options are stateless markup
+    _morphControl(live, next);
+    return live;
+  }
+  if (_isControl(live)) { _morphControl(live, next); return live; }
+  if (_isProtectedSubtree(live)) return live;
+
+  if (!next.firstElementChild) {
+    // Text leaf. Streams append their delta; everything else is one textContent
+    // write, and only when the template text actually changed.
+    const txt = next.textContent;
+    if (live.dataset && live.dataset.liveScroll !== undefined) {
+      _setStreamText(live, txt);
+      _tmplText.set(live, txt);
+      return live;
+    }
+    if (_tmplText.get(live) !== txt || live.firstElementChild) {
+      live.textContent = txt;
+      _tmplText.set(live, txt);
+    }
+    return live;
+  }
+  _morphChildren(live, next);
+  return live;
+}
+
+function _morphChildren(live, next) {
+  const nextKids = [...next.children];
+  const keyed = nextKids.length > 0 && nextKids.every(k => k.dataset && k.dataset.id);
+
+  if (!keyed) {
+    const oldKids = [...live.children].filter(el => !(el.dataset && el.dataset.injected));
+    for (let i = 0; i < nextKids.length; i++) {
+      const ok = oldKids[i];
+      if (!ok) live.appendChild(_adoptNode(nextKids[i]));
+      else _morph(ok, nextKids[i]);
+    }
+    for (let i = nextKids.length; i < oldKids.length; i++) oldKids[i].remove();
+    return;
+  }
+
+  // Keyed list: reuse every entry that is already on screen, insert only the
+  // new ones. An unchanged entry is skipped whole, so nothing inside it (not
+  // even a "Show more" button the UI injected) is disturbed.
+  const byKey = new Map();
+  for (const el of [...live.children]) {
+    const k = el.dataset && el.dataset.id;
+    if (k) byKey.set(k, el);
+    else el.remove();                 // the "No comments yet" placeholder
+  }
+  const wanted = new Set(nextKids.map(k => k.dataset.id));
+  for (const [k, el] of byKey) {
+    if (!wanted.has(k)) { el.remove(); byKey.delete(k); }
+  }
+
+  let cursor = live.firstElementChild;
+  for (const nk of nextKids) {
+    const el = byKey.get(nk.dataset.id);
+    if (!el) { live.insertBefore(_adoptNode(nk), cursor); continue; }
+    if (el === cursor) cursor = cursor.nextElementSibling;
+    else live.insertBefore(el, cursor);
+    const html = nk.outerHTML;
+    if (_tmplHtml.get(el) === html) continue;    // identical entry → hands off
+    _morph(el, nk);
+    _tmplHtml.set(el, html);
+  }
+}
+
+// Parse a rendered template string into a detached element tree.
+function _parseHtml(html) {
+  const tpl = document.createElement('template');
+  tpl.innerHTML = String(html || '').trim();
+  const wrap = document.createElement('div');
+  wrap.appendChild(tpl.content);
+  return wrap;
+}
+
+// First paint: write the markup once and record it as the diff baseline, so
+// the next update morphs against the right "as rendered" values.
+function _renderInto(container, html) {
+  container.innerHTML = html;
+  for (const c of container.children) _stamp(c);
+}
+
+// Apply `html` to `container` in place. Falls back to a full write only on the
+// very first paint, when there is nothing to diff against yet.
+function _morphInto(container, html) {
+  if (!container) return;
+  if (!container.firstElementChild) { _renderInto(container, html); return; }
+  _morphChildren(container, _parseHtml(html));
+}
+
+// One-shot event binding. The detail dialog and the board rebind after every
+// incremental update, and every node that survived the update already carries
+// its listeners — binding it a second time would fire each handler twice.
+const _boundEvents = new WeakMap();
+
+function _on(el, type, handler, tag) {
+  if (!el) return false;
+  const key = tag ? `${type}:${tag}` : type;
+  let set = _boundEvents.get(el);
+  if (!set) { set = new Set(); _boundEvents.set(el, set); }
+  if (set.has(key)) return false;
+  set.add(key);
+  el.addEventListener(type, handler);
+  return true;
 }
 
 function _renderBoard() {
@@ -743,7 +1038,18 @@ function _renderBoard() {
         </div>
       </div>`;
   }
-  cols.innerHTML = html;
+  // Incremental: cards that did not change are reused as-is (matched by their
+  // data-id), so a refresh never rebuilds the column a ticket was opened from.
+  // Rebuilding it would destroy the clicked card mid-update and make the open
+  // dialog look like it closed and reopened; it would also throw away each
+  // column's scroll offset, which is restored here for the same reason.
+  const tops = new Map();
+  cols.querySelectorAll('.board-column-body').forEach(b => tops.set(b.dataset.status, b.scrollTop));
+  _morphInto(cols, html);
+  cols.querySelectorAll('.board-column-body').forEach(b => {
+    const top = tops.get(b.dataset.status);
+    if (top !== undefined && b.scrollTop !== top) b.scrollTop = top;
+  });
   _bindBoardEvents();
   if (_composerStatus) _openComposer(_composerStatus, true);
 }
@@ -790,10 +1096,12 @@ function _detailSignature(t) {
   const ps = (t && t.pipeline_state && typeof t.pipeline_state === 'object') ? t.pipeline_state : null;
   const comments = (t && t.comments) || [];
   const last = comments.length ? comments[comments.length - 1] : null;
+  const attachments = (t && t.attachments) || [];
   return JSON.stringify({
     st: t.status, pr: t.priority || '', as: t.assignee || '', gr: t.group || '',
     ti: t.title || '', de: t.description || '',
     n: comments.length, lc: last ? (last.id || last.created_at || '') : '',
+    at: attachments.length, atl: attachments.length ? attachments[attachments.length - 1].id : '',
     ps: ps ? [ps.status || '', ps.stage || ''] : null,
     // The live panel changes every couple of seconds while a stage runs, and
     // none of it shows up in the fields above — without this the detail view
@@ -806,6 +1114,8 @@ function _detailSignature(t) {
     sk: [t.skills || [], (_groupByName(t.group) || {}).skills || []],
     lk: [t.parent ? t.parent.id : '',
          (t.children || []).map(c => c.id + (c.status || '')).join(',')],
+    // Queue badge — its position moves while the dialog stays open.
+    qu: [!!t.queued, t.queue_position || 0, t.queue_length || 0],
   });
 }
 
@@ -831,6 +1141,18 @@ function _groupChipHtml(name) {
   return `<span class="board-chip board-chip-group" style="color:${_esc(c)};border-color:${_esc(c)}59;background:${_esc(c)}26">${_esc(name)}</span>`;
 }
 
+// "In Queue: 2/5" badge — shown while the ticket waits in the "Assign to AI"
+// queue. Built from the freshly delivered queue_position/queue_length of every
+// response (never cached client-side), so it follows the board/detail polls and
+// vanishes by itself the moment the ticket leaves the queue.
+function _queueBadgeHtml(t) {
+  if (!t || !t.queued) return '';
+  const pos = t.queue_position;
+  const len = t.queue_length;
+  return `<span class="queue-badge" title="Position ${_esc(pos)} von ${_esc(len)} in der AI-Warteschlange">`
+    + `In Queue: ${_esc(pos)}/${_esc(len)}</span>`;
+}
+
 function _cardHtml(t) {
   const grp = _groupChipHtml(t.group);
   const prio = t.priority ? `<span class="board-chip prio-${_esc(t.priority)}">${_esc(t.priority)}</span>` : '';
@@ -852,48 +1174,51 @@ function _cardHtml(t) {
     <div class="board-card${running ? ' board-ai-running' : ''}" draggable="true" data-id="${_esc(t.id)}">
       <div class="board-card-title">${_esc(t.title || 'Untitled')}</div>
       ${desc}
-      <div class="board-card-foot">${grp}${prio}${assignee}${comments}${aiPill}${src}</div>
+      <div class="board-card-foot">${grp}${prio}${assignee}${comments}${_queueBadgeHtml(t)}${aiPill}${src}</div>
     </div>`;
 }
 
+// Runs after every board render. Cards and columns survive the incremental
+// update with their listeners intact, so each binding goes through _on() and
+// only the newly created nodes actually get wired.
 function _bindBoardEvents() {
   const cols = document.getElementById('board-columns');
   if (!cols) return;
 
   cols.querySelectorAll('.board-card').forEach(card => {
-    card.addEventListener('click', () => { _openDetail(card.dataset.id); });
-    card.addEventListener('dragstart', (e) => {
+    _on(card, 'click', () => { _openDetail(card.dataset.id); });
+    _on(card, 'dragstart', (e) => {
       _dragId = card.dataset.id;
       e.dataTransfer.effectAllowed = 'move';
       try { e.dataTransfer.setData('text/plain', card.dataset.id); } catch (_) {}
       card.classList.add('dragging');
     });
-    card.addEventListener('dragend', () => { card.classList.remove('dragging'); _dragId = null; _clearDropTargets(); });
+    _on(card, 'dragend', () => { card.classList.remove('dragging'); _dragId = null; _clearDropTargets(); });
   });
 
   cols.querySelectorAll('.board-column').forEach(col => {
     const body = col.querySelector('.board-column-body');
-    col.addEventListener('dragover', (e) => {
+    _on(col, 'dragover', (e) => {
       if (!_dragId) return;
       e.preventDefault();
       e.dataTransfer.dropEffect = 'move';
       col.classList.add('drop-target');
     });
-    col.addEventListener('dragleave', (e) => {
+    _on(col, 'dragleave', (e) => {
       if (!col.contains(e.relatedTarget)) col.classList.remove('drop-target');
     });
-    col.addEventListener('drop', (e) => {
+    _on(col, 'drop', (e) => {
       e.preventDefault();
       col.classList.remove('drop-target');
       if (!_dragId) return;
       const status = col.dataset.status;
-      const index = _dropIndex(body, e.clientY);
+      const index = _dropIndex(col.querySelector('.board-column-body') || body, e.clientY);
       _handleDrop(_dragId, status, index);
     });
   });
 
   cols.querySelectorAll('.board-add-btn').forEach(btn => {
-    btn.addEventListener('click', () => _openComposer(btn.dataset.status));
+    _on(btn, 'click', () => _openComposer(btn.dataset.status));
   });
 }
 
@@ -935,6 +1260,10 @@ function _openComposer(status, keepState) {
   _composerStatus = status;
   const col = document.querySelector(`.board-column[data-status="${status}"] .board-column-add`);
   if (!col) return;
+  // Re-render with the composer already open (keepState): the incremental
+  // update left it untouched, so rebuilding it here would throw away the title
+  // the user is in the middle of typing.
+  if (keepState && col.querySelector('#board-composer-active')) return;
   col.innerHTML = `
     <div class="board-composer" id="board-composer-active">
       <textarea placeholder="Ticket title…" id="board-composer-input"></textarea>
@@ -966,9 +1295,11 @@ function _cancelComposer() {
   if (col) {
     const wrap = col.closest('.board-column-add');
     const status = wrap?.dataset.status;
-    if (wrap) wrap.innerHTML = `<button class="board-add-btn" data-status="${status}">+ Add a ticket</button>`;
+    // _renderInto, so the restored button is registered as the render baseline
+    // the next incremental board update diffs against.
+    if (wrap) _renderInto(wrap, `<button class="board-add-btn" data-status="${status}">+ Add a ticket</button>`);
     const btn = wrap?.querySelector('.board-add-btn');
-    if (btn) btn.addEventListener('click', () => _openComposer(btn.dataset.status));
+    if (btn) _on(btn, 'click', () => _openComposer(btn.dataset.status));
   }
 }
 
@@ -1000,9 +1331,32 @@ async function _openDetail(id) {
   let data;
   try {
     data = await _fetchDetail(id);
-  } catch (e) {
-    _toast('Failed to load ticket');
-    _detailId = null;
+  } catch (err) {
+    // Show *why* the load failed inside the detail view itself instead of
+    // leaving a blank area. The board window stays open.
+    const msg = err && err.message ? err.message : 'Failed to load ticket';
+    _toast(msg);
+    _closeDetail();
+    const errModal = document.createElement('div');
+    errModal.className = 'modal';
+    errModal.id = 'board-detail-modal';
+    errModal.innerHTML = `
+    <div class="modal-content board-detail-content">
+      <div class="modal-header">
+        <h4>Ticket</h4>
+        <span style="flex:1"></span>
+        <button class="close-btn" id="board-detail-close">✖</button>
+      </div>
+      <div class="board-detail-body">
+        <div class="board-empty" style="text-align:left">${_esc(msg)}</div>
+      </div>
+    </div>`;
+    document.body.appendChild(errModal);
+    let downOnErrBackdrop = false;
+    errModal.addEventListener('mousedown', (e) => { downOnErrBackdrop = (e.target === errModal); });
+    errModal.addEventListener('click', (e) => { if (e.target === errModal && downOnErrBackdrop) _closeDetail(); });
+    const errClose = errModal.querySelector('#board-detail-close');
+    if (errClose) errClose.addEventListener('click', () => _closeDetail());
     return;
   }
   if (_detailId !== id) return;
@@ -1012,7 +1366,9 @@ async function _openDetail(id) {
   const modal = document.createElement('div');
   modal.className = 'modal';
   modal.id = 'board-detail-modal';
-  modal.innerHTML = _detailHtml(data);
+  // First paint writes the markup once and records it as the baseline every
+  // later update diffs against. From here on the dialog is only ever morphed.
+  _renderInto(modal, _detailHtml(data));
   document.body.appendChild(modal);
   _detailSig = _detailSignature(data);
 
@@ -1032,6 +1388,7 @@ function _closeDetail() {
   if (m) m.remove();
   _detailId = null;
   _detailSig = null;
+  _detailData = null;
   if (_aiPollTimer) { clearTimeout(_aiPollTimer); _aiPollTimer = null; }
 }
 
@@ -1418,7 +1775,7 @@ function _aiTokensHtml(ps) {
   const effort = rounds
     ? ` · <span title="Agent rounds and tool calls across every stage run on this ticket">↻ ${rounds} ⚒ ${calls}</span>`
     : '';
-  return `<span class="board-card-meta" title="${_esc(title)}">Σ ${_fmtTok(totalIn)} in / ${_fmtTok(tok.out)} out${costHtml}${effort}</span>`;
+  return `<span class="board-card-meta" data-id="tokens" title="${_esc(title)}">Σ ${_fmtTok(totalIn)} in / ${_fmtTok(tok.out)} out${costHtml}${effort}</span>`;
 }
 
 // Duration for the live panel: seconds while it's short, m:ss once it matters.
@@ -1434,6 +1791,15 @@ function _fmtDur(s) {
 // with its elapsed time and output tail, and the agent's own text as it
 // streams. Without this a stage is invisible until it ends, so a wedged run
 // and a working one look identical for as long as they last.
+// Every element here carries a `data-id`, and that is load-bearing rather than
+// decorative: this block is re-rendered every couple of seconds and it CHANGES
+// SHAPE as it goes — the tool row appears while a command runs and is gone the
+// moment it finishes, "Thinking" gives way to "Agent", the step counter shows
+// up with the first round. Matching such a list positionally makes every
+// element after the change point line up with the wrong node, and the output
+// pane — the one thing in the dialog someone is actually reading — gets
+// rebuilt, which sends its scrollbar back to the top. Keyed, each part is
+// found again by name, and the panes are simply left alone.
 function _aiLiveHtml(ps) {
   const live = ps && ps.live;
   if (!live || typeof live !== 'object') return '';
@@ -1442,43 +1808,46 @@ function _aiLiveHtml(ps) {
   const round = Number(live.round) || 0;
   const maxRounds = Number(live.max_rounds) || 0;
   const head = [];
-  if (round) head.push(`<span class="board-card-meta">Step ${round}${maxRounds ? ' / ' + maxRounds : ''}</span>`);
-  if (live.elapsed_s) head.push(`<span class="board-card-meta" title="Time this stage has been running">⏱ ${_fmtDur(live.elapsed_s)}</span>`);
-  if (live.tool_calls) head.push(`<span class="board-card-meta" title="Tool calls in this stage run">⚒ ${_esc(String(live.tool_calls))}</span>`);
-  if (live.model) head.push(`<span class="board-card-meta">${_esc(live.model)}</span>`);
-  if (head.length) parts.push(`<div class="board-ai-live-head">${head.join('')}</div>`);
+  if (round) head.push(`<span class="board-card-meta" data-id="step">Step ${round}${maxRounds ? ' / ' + maxRounds : ''}</span>`);
+  if (live.elapsed_s) head.push(`<span class="board-card-meta" data-id="elapsed" title="Time this stage has been running">⏱ ${_fmtDur(live.elapsed_s)}</span>`);
+  if (live.tool_calls) head.push(`<span class="board-card-meta" data-id="calls" title="Tool calls in this stage run">⚒ ${_esc(String(live.tool_calls))}</span>`);
+  if (live.model) head.push(`<span class="board-card-meta" data-id="model">${_esc(live.model)}</span>`);
+  if (head.length) parts.push(`<div class="board-ai-live-head" data-id="head">${head.join('')}</div>`);
 
-  if (live.note) parts.push(`<div class="board-ai-live-note">${_esc(live.note)}</div>`);
+  if (live.note) parts.push(`<div class="board-ai-live-note" data-id="note">${_esc(live.note)}</div>`);
 
   if (live.tool) {
     // A command still running after a couple of minutes is the thing worth
     // seeing — that is exactly the state that used to be invisible.
     const secs = Number(live.tool_elapsed_s) || 0;
     parts.push(
-      `<div class="board-ai-live-tool">` +
-        `<span class="${secs >= 120 ? 'slow' : 'cmd'}">▸ ${_esc(live.tool)}` +
+      `<div class="board-ai-live-tool" data-id="tool">` +
+        `<span class="${secs >= 120 ? 'slow' : 'cmd'}" data-id="tool-name">▸ ${_esc(live.tool)}` +
         (secs ? ` · ${_fmtDur(secs)}` : '') + `</span>\n` +
-        `<span class="cmd">${_esc(String(live.command || '').slice(0, 600))}</span>` +
-        (live.tail ? `<div class="board-ai-live-out" data-live-scroll="out">${_esc(live.tail)}</div>` : '') +
+        `<span class="cmd" data-id="tool-cmd">${_esc(String(live.command || '').slice(0, 600))}</span>` +
+        (live.tail ? `<div class="board-ai-live-out" data-id="out" data-live-scroll="out">${_esc(live.tail)}</div>` : '') +
       `</div>`);
   } else if (live.tail) {
-    // Tail of the tool that just finished, while the next round spins up.
-    parts.push('<div class="board-ai-live-tool">'
-      + `<div class="board-ai-live-out" data-live-scroll="out">${_esc(live.tail)}</div></div>`);
+    // Tail of the tool that just finished, while the next round spins up. Same
+    // `data-id="tool"` wrapper and `data-id="out"` pane as the branch above, so
+    // the finishing command takes its two labels away and leaves the output
+    // pane — with the reader's scroll position — standing.
+    parts.push('<div class="board-ai-live-tool" data-id="tool">'
+      + `<div class="board-ai-live-out" data-id="out" data-live-scroll="out">${_esc(live.tail)}</div></div>`);
   }
 
   if (live.text) {
-    parts.push('<div class="board-ai-live-label">Agent</div>');
-    parts.push(`<div class="board-ai-live-text" data-live-scroll="text">${_esc(live.text)}</div>`);
+    parts.push('<div class="board-ai-live-label" data-id="say-label">Agent</div>');
+    parts.push(`<div class="board-ai-live-text" data-id="say" data-live-scroll="text">${_esc(live.text)}</div>`);
   } else if (live.thinking) {
     // Only while there is no visible text yet: once the agent starts writing,
     // its answer is the more useful thing to show.
-    parts.push('<div class="board-ai-live-label">Thinking</div>');
-    parts.push(`<div class="board-ai-live-text thinking" data-live-scroll="thinking">${_esc(live.thinking)}</div>`);
+    parts.push('<div class="board-ai-live-label" data-id="say-label">Thinking</div>');
+    parts.push(`<div class="board-ai-live-text thinking" data-id="say" data-live-scroll="thinking">${_esc(live.thinking)}</div>`);
   }
 
   if (!parts.length) return '';
-  return `<div class="board-ai-live" id="bd-ai-live">${parts.join('')}</div>`;
+  return `<div class="board-ai-live" id="bd-ai-live" data-id="ai-live">${parts.join('')}</div>`;
 }
 
 function _aiSectionHtml(t) {
@@ -1488,12 +1857,12 @@ function _aiSectionHtml(t) {
   if (running) {
     const stage = ps.stage ? _esc(ps.stage) : 'AI';
     return `
-      <div class="board-ai-box" id="bd-ai-box">
-        <span class="board-ai-pill"><span class="board-ai-dot"></span>✦ AI working…</span>
-        <span class="board-card-meta" id="bd-ai-status">Stage: ${stage}</span>
+      <div class="board-ai-box" id="bd-ai-box" data-id="ai">
+        <span class="board-ai-pill" data-id="pill"><span class="board-ai-dot"></span>✦ AI working…</span>
+        <span class="board-card-meta" id="bd-ai-status" data-id="status">Stage: ${stage}</span>
         ${tokHtml}
-        <span style="flex:1"></span>
-        <button class="board-btn" id="bd-stop-ai" title="Stop the AI pipeline for this ticket">⏹ Stop</button>
+        <span style="flex:1" data-id="spacer"></span>
+        <button class="board-btn" id="bd-stop-ai" data-id="stop" title="Stop the AI pipeline for this ticket">⏹ Stop</button>
       </div>
       ${_aiLiveHtml(ps)}`;
   }
@@ -1501,9 +1870,9 @@ function _aiSectionHtml(t) {
   // including one whose earlier run was stopped or errored (re-assign).
   if (t.status === 'New') {
     return `
-      <div class="board-ai-box" id="bd-ai-box">
-        <button class="board-btn" id="bd-assign-ai" title="Assign the AI pipeline to this ticket">✦ Assign to AI</button>
-        <span class="board-card-meta" id="bd-ai-status">${ps && ps.status === 'stopped' ? '⏹ previous run stopped' : ''}</span>
+      <div class="board-ai-box" id="bd-ai-box" data-id="ai">
+        <button class="board-btn" id="bd-assign-ai" data-id="assign" title="Assign the AI pipeline to this ticket">✦ Assign to AI</button>
+        <span class="board-card-meta" id="bd-ai-status" data-id="status">${ps && ps.status === 'stopped' ? '⏹ previous run stopped' : ''}</span>
         ${tokHtml}
       </div>`;
   }
@@ -1514,14 +1883,14 @@ function _aiSectionHtml(t) {
       : `✦ AI: ${_esc(ps.status)}`;
     const detail = ps.stage ? ` (${_esc(ps.stage)})` : '';
     return `
-      <div class="board-ai-box" id="bd-ai-box">
-        <span class="board-card-meta" id="bd-ai-status">${label}${detail}</span>
+      <div class="board-ai-box" id="bd-ai-box" data-id="ai">
+        <span class="board-card-meta" id="bd-ai-status" data-id="status">${label}${detail}</span>
         ${tokHtml}
       </div>`;
   }
   // Finished (done) pipelines keep their cost visible.
   if (tokHtml) {
-    return `<div class="board-ai-box" id="bd-ai-box">${tokHtml}</div>`;
+    return `<div class="board-ai-box" id="bd-ai-box" data-id="ai">${tokHtml}</div>`;
   }
   return '';
 }
@@ -1748,19 +2117,27 @@ function _detailHtml(t) {
     .concat(['<option value="__new__">+ New group…</option>']).join('');
   const comments = (t.comments || []).map(_commentHtml).join('') || '<div class="board-empty" style="text-align:left">No comments yet</div>';
   const history = (t.history || []).map(_historyHtml).join('') || '<div class="board-empty" style="text-align:left">No history</div>';
+  const attachments = (t.attachments || []).map(_attachmentHtml).join('') || '<div class="board-empty" style="text-align:left">No attachments yet</div>';
   return `
     <div class="modal-content board-detail-content">
       <div class="modal-header">
         <h4>Ticket</h4>
+        ${_queueBadgeHtml(t)}
         <span style="flex:1"></span>
         <button class="close-btn" id="board-detail-close">✖</button>
       </div>
+      <!-- Every direct child of .board-detail-body carries a data-id. The
+           incremental update matches keyed children by name instead of by
+           position, and position is exactly what breaks here: the AI box and
+           the "Linked tickets" pair appear and disappear while the dialog is
+           open, and without keys everything below them shifts by one and gets
+           rewritten into the wrong node. -->
       <div class="board-detail-body">
-        <div class="board-field">
+        <div class="board-field" data-id="title">
           <label>Title</label>
           <input class="board-input" id="bd-title" value="${_esc(t.title || '')}">
         </div>
-        <div class="board-row">
+        <div class="board-row" data-id="meta">
           <div class="board-field"><label>Column</label>
             <select class="board-select" id="bd-status">${statusOpts}</select></div>
           <div class="board-field"><label>Priority</label>
@@ -1770,7 +2147,7 @@ function _detailHtml(t) {
           <div class="board-field"><label>Group</label>
             <select class="board-select" id="bd-group" title="Project group — the AI pipeline works in this group's workspace folder">${groupOpts}</select></div>
         </div>
-        <div class="board-field">
+        <div class="board-field" data-id="skills">
           <label>Skills <span style="opacity:.5;font-weight:normal">— the AI coder follows these procedures</span></label>
           <div id="bd-skill-chips" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px;">${_skillChipsHtml(t)}</div>
           <div style="display:flex;gap:6px;">
@@ -1782,14 +2159,14 @@ function _detailHtml(t) {
             </select>` : ''}
           </div>
         </div>
-        <div class="board-field">
+        <div class="board-field" data-id="description">
           <label>Description
             <button class="board-md-edit" id="bd-desc-edit" title="Edit description">✏️ Edit</button>
           </label>
           <div class="board-md" id="bd-desc-view">${t.description ? _md(t.description) : '<span style="opacity:.4">No description</span>'}</div>
           <textarea class="board-textarea" id="bd-description" placeholder="Add a description…" style="display:none">${_esc(t.description || '')}</textarea>
         </div>
-        <div style="display:flex;gap:8px;align-items:center;">
+        <div style="display:flex;gap:8px;align-items:center;" data-id="actions">
           <button class="board-btn primary" id="bd-save">Save changes</button>
           <button class="board-btn" id="bd-delete" style="color:var(--red);border-color:color-mix(in srgb,var(--red) 30%,transparent);">Delete ticket</button>
           <span style="flex:1"></span>
@@ -1799,15 +2176,22 @@ function _detailHtml(t) {
         ${_aiSectionHtml(t)}
         ${_linkedHtml(t)}
 
-        <div class="board-section-title">Comments</div>
-        <div id="bd-comments">${comments}</div>
-        <div class="board-field">
+        <div class="board-section-title" data-id="attachments-title">Attachments</div>
+        <div class="board-attachments" id="bd-attachments" data-id="attachments">${attachments}</div>
+        <div class="board-field" data-id="attach-add">
+          <input type="file" id="bd-attachment-input" accept="image/png,image/jpeg,image/gif,image/webp" style="display:none">
+          <div><button class="board-btn" id="bd-attachment-add">📎 Attach image</button></div>
+        </div>
+
+        <div class="board-section-title" data-id="comments-title">Comments</div>
+        <div id="bd-comments" data-id="comments">${comments}</div>
+        <div class="board-field" data-id="comment-add">
           <textarea class="board-textarea" id="bd-comment-input" placeholder="Write a comment…" style="min-height:56px"></textarea>
           <div><button class="board-btn primary" id="bd-comment-add" style="margin-top:6px;">Comment</button></div>
         </div>
 
-        <div class="board-section-title">History</div>
-        <div class="board-history" id="bd-history">${history}</div>
+        <div class="board-section-title" data-id="history-title">History</div>
+        <div class="board-history" id="bd-history" data-id="history">${history}</div>
       </div>
     </div>`;
 }
@@ -1820,7 +2204,11 @@ function _linkedHtml(t) {
   let rows = '';
   if (parent) rows += _linkRowHtml(parent, '↑ origin');
   for (const c of children) rows += _linkRowHtml(c, '↳ follow-up');
-  return `<div class="board-section-title">Linked tickets</div><div class="board-links" id="bd-links">${rows}</div>`;
+  // Two keyed children, not one wrapper: they are direct children of the
+  // dialog body, and the reviewer can spawn a follow-up ticket mid-run — the
+  // pair has to be able to appear without displacing anything below it.
+  return `<div class="board-section-title" data-id="links-title">Linked tickets</div>`
+    + `<div class="board-links" id="bd-links" data-id="links">${rows}</div>`;
 }
 
 function _linkRowHtml(l, kind) {
@@ -1885,6 +2273,27 @@ function _commentHtml(c) {
     </div>`;
 }
 
+function _humanSize(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function _attachmentHtml(a) {
+  return `
+    <div class="board-attachment" data-id="${_esc(a.id)}">
+      <a href="${_esc(a.url)}" target="_blank" rel="noopener" title="Open full size">
+        <img class="board-attachment-img" src="${_esc(a.url)}" alt="${_esc(a.file_name || 'attachment')}" loading="lazy">
+      </a>
+      <div class="board-attachment-meta">
+        <span class="board-attachment-name" title="${_esc(a.file_name || '')}">${_esc(a.file_name || '')}</span>
+        <span class="board-attachment-size">${_esc(_humanSize(a.size_bytes))}</span>
+      </div>
+      <button class="board-attachment-del" data-id="${_esc(a.id)}" title="Delete attachment">🗑</button>
+    </div>`;
+}
+
 function _historyHtml(e) {
   let label;
   switch (e.event_type) {
@@ -1893,22 +2302,35 @@ function _historyHtml(e) {
     case 'edited': label = `edited <b>${_esc(e.field || '')}</b>${e.to_value ? ` to “${_esc(e.to_value)}”` : ''}`; break;
     case 'commented': label = 'added a comment'; break;
     case 'linked': label = `linked ${_esc(e.field || 'ticket')} <b>${_esc((e.to_value || '').slice(0, 8))}</b>`; break;
+    case 'attached': label = `attached <b>${_esc(e.to_value || 'an image')}</b>`; break;
+    case 'attachment_deleted': label = `removed attachment <b>${_esc(e.to_value || '')}</b>`; break;
     default: label = _esc(e.event_type);
   }
   const who = e.actor ? _esc(e.actor) : 'someone';
-  return `<div class="board-hist-row"><span class="board-hist-dot">●</span><span><b>${who}</b> ${label}</span><span class="board-hist-time">${_esc(_timeAgo(e.created_at))}</span></div>`;
+  // Keyed like comments and attachments: the pipeline writes history rows all
+  // through a run, and an unkeyed list is matched positionally — one new event
+  // at the top would rewrite every row below it on every poll.
+  return `<div class="board-hist-row" data-id="${_esc(e.id || e.created_at || '')}"><span class="board-hist-dot">●</span><span><b>${who}</b> ${label}</span><span class="board-hist-time">${_esc(_timeAgo(e.created_at))}</span></div>`;
 }
 
+// Wires the dialog. Runs after the first paint AND after every incremental
+// update, so every binding goes through _on(): a node that survived the update
+// still carries its listener and must not get a second one (that would delete a
+// comment twice, post a comment twice, …). Handlers read the ticket from
+// `_detailData`, which the render below keeps current — a listener bound once
+// must not close over the first render's stale data.
 function _bindDetailEvents(modal, data) {
   const id = data.id;
-  modal.querySelector('#board-detail-close').addEventListener('click', () => _closeDetail());
+  _detailData = data;
+  _on(modal.querySelector('#board-detail-close'), 'click', () => _closeDetail());
 
   // Window chrome: the dialog drags, edge-docks and top-snaps to fullscreen
-  // exactly like the board window, via the same shared helper. Re-wired on
-  // every re-render because innerHTML replaces header + content.
+  // exactly like the board window, via the same shared helper. Bound once —
+  // the incremental update keeps header + content, along with any position the
+  // user dragged them to.
   const dContent = modal.querySelector('.modal-content');
   const dHeader = modal.querySelector('.modal-header');
-  if (dContent && dHeader) {
+  if (dContent && dHeader && !_boundEvents.has(dHeader)) {
     makeWindowDraggable(modal, {
       content: dContent,
       header: dHeader,
@@ -1918,7 +2340,7 @@ function _bindDetailEvents(modal, data) {
       onEnterFullscreen: () => _enterFullscreenEl(modal, dContent),
       onExitFullscreen: (cx, cy) => _exitFullscreenEl(modal, dContent, cx, cy),
     });
-    dHeader.addEventListener('dblclick', (e) => {
+    _on(dHeader, 'dblclick', (e) => {
       if (e.target.closest('button, input, select, textarea')) return;
       if (modal.classList.contains(FS_CLASS)) _exitFullscreenEl(modal, dContent, null, null);
       else _enterFullscreenEl(modal, dContent);
@@ -1927,7 +2349,7 @@ function _bindDetailEvents(modal, data) {
 
   const descEditBtn = modal.querySelector('#bd-desc-edit');
   if (descEditBtn) {
-    descEditBtn.addEventListener('click', () => {
+    _on(descEditBtn, 'click', () => {
       const view = modal.querySelector('#bd-desc-view');
       const ta = modal.querySelector('#bd-description');
       if (!ta) return;
@@ -1945,7 +2367,7 @@ function _bindDetailEvents(modal, data) {
     });
   }
 
-  modal.querySelector('#bd-status').addEventListener('change', async (e) => {
+  _on(modal.querySelector('#bd-status'), 'change', async (e) => {
     try {
       await _moveTicket(id, e.target.value, null);
       await _fetchTickets();
@@ -1960,9 +2382,9 @@ function _bindDetailEvents(modal, data) {
   // POST /groups right away, so it exists server-side and persists.
   const groupSel = modal.querySelector('#bd-group');
   if (groupSel) {
-    groupSel.addEventListener('change', () => {
+    _on(groupSel, 'change', () => {
       if (groupSel.value !== '__new__') return;
-      const prev = data.group || '';
+      const prev = (_detailData && _detailData.group) || '';
       _openNewGroupDialog({
         onCancel: () => { groupSel.value = prev; },
         onCreated: (g) => {
@@ -1983,14 +2405,14 @@ function _bindDetailEvents(modal, data) {
     });
   }
 
-  modal.querySelector('#bd-save').addEventListener('click', async () => {
+  _on(modal.querySelector('#bd-save'), 'click', async () => {
     const gv = groupSel ? groupSel.value : '';
     const patch = {
       title: modal.querySelector('#bd-title').value.trim() || 'Untitled',
       description: modal.querySelector('#bd-description').value,
       priority: modal.querySelector('#bd-priority').value || null,
       assignee: modal.querySelector('#bd-assignee').value.trim() || null,
-      group: gv === '__new__' ? (data.group || '') : gv,
+      group: gv === '__new__' ? ((_detailData && _detailData.group) || '') : gv,
     };
     try {
       await _updateTicket(id, patch);
@@ -2007,33 +2429,40 @@ function _bindDetailEvents(modal, data) {
   const skillHost = modal.querySelector('#bd-skill-picker');
   if (skillHost) {
     const scopeSel = modal.querySelector('#bd-skill-scope');
-    const ticketGroup = () => _groupByName(data.group);
+    // Read through _detailData, not the captured `data`: the picker is mounted
+    // once and stays mounted across updates, so a closure over the first
+    // render's skill list would go stale.
+    const ticketSkills = () => (_detailData && _detailData.skills) || [];
+    const ticketGroup = () => _groupByName(_detailData && _detailData.group);
     // Both chip kinds count as "already attached": re-adding an inherited
     // skill to the ticket would only render the same name twice.
     const effectiveSkills = () => {
       const g = ticketGroup();
-      return [...(data.skills || []), ...((g && g.skills) || [])];
+      return [...ticketSkills(), ...((g && g.skills) || [])];
     };
-    _mountSkillPicker(skillHost, {
-      idPrefix: 'bd',
-      assigned: effectiveSkills,
-      onPick: (name) => {
-        if (scopeSel && scopeSel.value === 'group') {
-          const g = ticketGroup();
-          _saveGroupSkills(g, [...((g && g.skills) || []), name]);
-        } else {
-          _saveTicketSkills(id, [...(data.skills || []), name]);
-        }
-      },
-    });
+    if (!_boundEvents.has(skillHost)) {
+      _boundEvents.set(skillHost, new Set(['mounted']));
+      _mountSkillPicker(skillHost, {
+        idPrefix: 'bd',
+        assigned: effectiveSkills,
+        onPick: (name) => {
+          if (scopeSel && scopeSel.value === 'group') {
+            const g = ticketGroup();
+            _saveGroupSkills(g, [...((g && g.skills) || []), name]);
+          } else {
+            _saveTicketSkills(id, [...ticketSkills(), name]);
+          }
+        },
+      });
+    }
     modal.querySelectorAll('.bd-skill-remove').forEach(btn => {
-      btn.addEventListener('click', () => {
+      _on(btn, 'click', () => {
         const name = btn.dataset.skill;
-        _saveTicketSkills(id, (data.skills || []).filter(s => s !== name));
+        _saveTicketSkills(id, ticketSkills().filter(s => s !== name));
       });
     });
     modal.querySelectorAll('.bd-gskill-remove').forEach(btn => {
-      btn.addEventListener('click', () => {
+      _on(btn, 'click', () => {
         const name = btn.dataset.skill;
         const g = ticketGroup();
         if (!g) return;
@@ -2043,7 +2472,7 @@ function _bindDetailEvents(modal, data) {
     });
   }
 
-  modal.querySelector('#bd-delete').addEventListener('click', async () => {
+  _on(modal.querySelector('#bd-delete'), 'click', async () => {
     if (!confirm('Delete this ticket? This cannot be undone.')) return;
     try {
       await _deleteTicket(id);
@@ -2065,13 +2494,13 @@ function _bindDetailEvents(modal, data) {
       _reloadDetail(id);
     } catch (_) { _toast('Failed to comment'); }
   };
-  modal.querySelector('#bd-comment-add').addEventListener('click', submitComment);
-  commentInput.addEventListener('keydown', (e) => {
+  _on(modal.querySelector('#bd-comment-add'), 'click', submitComment);
+  _on(commentInput, 'keydown', (e) => {
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); submitComment(); }
   });
 
   modal.querySelectorAll('.board-comment-del').forEach(btn => {
-    btn.addEventListener('click', async () => {
+    _on(btn, 'click', async () => {
       try {
         await _deleteComment(id, btn.dataset.id);
         _reloadDetail(id);
@@ -2079,16 +2508,50 @@ function _bindDetailEvents(modal, data) {
     });
   });
 
+  const attachmentInput = modal.querySelector('#bd-attachment-input');
+  const attachmentAddBtn = modal.querySelector('#bd-attachment-add');
+  if (attachmentAddBtn && attachmentInput) {
+    _on(attachmentAddBtn, 'click', () => attachmentInput.click());
+    _on(attachmentInput, 'change', async () => {
+      const file = attachmentInput.files && attachmentInput.files[0];
+      attachmentInput.value = '';
+      if (!file) return;
+      try {
+        await _uploadAttachment(id, file);
+        await _fetchTickets();
+        if (document.getElementById(MODAL_ID)) _renderBoard();
+        _reloadDetail(id);
+      } catch (e) {
+        _toast((e && e.message) ? e.message : 'Failed to upload attachment');
+      }
+    });
+  }
+
+  modal.querySelectorAll('.board-attachment-del').forEach(btn => {
+    _on(btn, 'click', async () => {
+      if (!confirm('Delete this attachment? This cannot be undone.')) return;
+      try {
+        await _deleteAttachment(id, btn.dataset.id);
+        _reloadDetail(id);
+      } catch (_) { _toast('Failed to delete attachment'); }
+    });
+  });
+
   // The pipeline stores the agents' FULL output as comments now (no more
   // 6-line snippets), so long comments render collapsed with a toggle.
   // Wired on every (re-)render; scrollHeight is measurable because the modal
-  // is already in the DOM when _bindDetailEvents runs.
+  // is already in the DOM when _bindDetailEvents runs. The toggle is marked
+  // `data-injected` so the incremental update — whose template knows nothing
+  // about it — leaves it (and the user's expanded/collapsed choice) alone.
   modal.querySelectorAll('.board-comment-body').forEach((body) => {
+    if (body.nextElementSibling
+        && body.nextElementSibling.classList.contains('board-comment-toggle')) return;
     if (body.scrollHeight <= 300) return;
     body.classList.add('collapsible', 'collapsed');
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'board-comment-toggle';
+    btn.dataset.injected = '1';
     btn.textContent = 'Show more ▾';
     btn.addEventListener('click', () => {
       const collapsed = body.classList.toggle('collapsed');
@@ -2099,7 +2562,7 @@ function _bindDetailEvents(modal, data) {
 
   const assignBtn = modal.querySelector('#bd-assign-ai');
   if (assignBtn) {
-    assignBtn.addEventListener('click', async () => {
+    _on(assignBtn, 'click', async () => {
       assignBtn.disabled = true;
       const status = modal.querySelector('#bd-ai-status');
       if (status) status.textContent = 'Starting…';
@@ -2109,6 +2572,9 @@ function _bindDetailEvents(modal, data) {
         if (document.getElementById(MODAL_ID)) _renderBoard();
         await _reloadDetail(id);
         _scheduleAiPoll(id);
+        // Light the sidebar dot / bump the queue count right away instead of
+        // waiting out the next activity poll.
+        _activityTick();
       } catch (e) {
         assignBtn.disabled = false;
         if (status) status.textContent = 'Error: ' + (e && e.message ? e.message : 'unknown');
@@ -2119,7 +2585,7 @@ function _bindDetailEvents(modal, data) {
 
   const stopBtn = modal.querySelector('#bd-stop-ai');
   if (stopBtn) {
-    stopBtn.addEventListener('click', async () => {
+    _on(stopBtn, 'click', async () => {
       stopBtn.disabled = true;
       stopBtn.textContent = 'Stopping…';
       try {
@@ -2127,6 +2593,8 @@ function _bindDetailEvents(modal, data) {
         await _fetchTickets();
         if (document.getElementById(MODAL_ID)) _renderBoard();
         _reloadDetail(id);
+        // The AI slot may have just been freed — re-check the sidebar dot.
+        _activityTick();
       } catch (e) {
         stopBtn.disabled = false;
         stopBtn.textContent = '⏹ Stop';
@@ -2137,11 +2605,12 @@ function _bindDetailEvents(modal, data) {
 
   // Linked tickets → jump to the linked ticket's detail view.
   modal.querySelectorAll('.board-link-row').forEach(row => {
-    row.addEventListener('click', () => { _openDetail(row.dataset.id); });
+    _on(row, 'click', () => { _openDetail(row.dataset.id); });
   });
 
-  // Keep the detail view live while the pipeline runs.
-  if (_isAiRunning(data)) _scheduleAiPoll(id);
+  // Keep the detail view live while the pipeline runs — or while the ticket
+  // waits in the AI queue, so its "In Queue: n/m" badge keeps moving.
+  if (_isAiRunning(data) || data.queued) _scheduleAiPoll(id);
 }
 
 // Light polling so streamed comments and column changes appear live while the
@@ -2162,7 +2631,7 @@ function _scheduleAiPoll(id) {
     // board nor the open ticket flickers on every tick.
     if (changed && document.getElementById(MODAL_ID)) _renderBoard();
     const t = _tickets.find(x => x.id === id);
-    if (_detailId === id && t && _isAiRunning(t)) _scheduleAiPoll(id);
+    if (_detailId === id && t && (_isAiRunning(t) || t.queued)) _scheduleAiPoll(id);
   }, AI_POLL_MS);
 }
 
@@ -2188,7 +2657,10 @@ function _boardSignature() {
       const round = ps && ps.live && typeof ps.live === 'object' ? (ps.live.round || 0) : 0;
       return [t.id, t.status, t.position || 0, t.title || '', t.priority || '',
               t.assignee || '', t.group || '', String(t.description || '').slice(0, 200),
-              ps ? [ps.status || '', ps.stage || '', round] : null];
+              ps ? [ps.status || '', ps.stage || '', round] : null,
+              // Queue badge: repaint when the ticket advances in the AI queue,
+              // otherwise "In Queue: 3/5" would freeze at its first value.
+              [!!t.queued, t.queue_position || 0, t.queue_length || 0]];
     }),
   ]);
 }
@@ -2219,7 +2691,105 @@ document.addEventListener('visibilitychange', () => {
   if (!document.hidden && _open) _livePollTick();
 });
 
+// ---------------------------------------------------------------------------
+// Sidebar "board is working" indicator
+//
+// Same feedback Deep Research gives while it runs: a small pulsing green dot on
+// the right edge of the sidebar entry, with a short status text left of it.
+// Deliberately reuses the research classes (.research-sb-running /
+// .research-sb-status / .research-sb-dot) so it is literally the same dot —
+// same size, colour, position and pulse — instead of a look-alike copy.
+// Where research prints its round ("R1") the board prints how many tickets are
+// waiting in the "Assign to AI" queue.
+//
+// Panel-independent (like research's _syncResearchRail): it polls the tiny
+// /api/tickets/ai-activity endpoint, so the dot shows up while the board window
+// is closed too.
+// ---------------------------------------------------------------------------
+const ACTIVITY_POLL_MS = 5000;
+const ACTIVITY_MAX_ERRORS = 5;   // give up after this many consecutive failures
+let _activityTimer = null;
+let _activitySig = null;
+let _activityErrors = 0;
+
+async function _fetchAiActivity() {
+  const res = await fetch(`${API_BASE}/api/tickets/ai-activity`, { credentials: 'same-origin' });
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  return await res.json();
+}
+
+function _renderAiActivity(info) {
+  const btn = document.getElementById('tool-board-btn');
+  if (!btn) return;
+  const running = !!(info && info.running);
+  const queued = Math.max(0, Number(info && info.queue_length) || 0);
+  let wrap = btn.querySelector('.board-sb-running');
+  // Nothing running → no dot at all (same rule research uses).
+  if (!running) {
+    if (wrap) wrap.remove();
+    return;
+  }
+  if (!wrap) {
+    wrap = document.createElement('span');
+    // .research-sb-running gives the exact layout/dot of the deep-research
+    // indicator; .board-sb-running is only our handle for finding it again.
+    wrap.className = 'research-sb-running board-sb-running';
+    wrap.innerHTML = '<span class="research-sb-status"></span><span class="research-sb-dot"></span>';
+    btn.appendChild(wrap);
+  }
+  // Just the number of waiting tickets, in the spot research uses for "R1".
+  // Empty while nothing waits — a bare "0" next to a pulsing dot reads as if
+  // the indicator were broken.
+  wrap.querySelector('.research-sb-status').textContent = queued > 0 ? String(queued) : '';
+  wrap.title = queued > 0
+    ? `Ticket board is working — ${queued} ticket${queued === 1 ? '' : 's'} waiting in the AI queue`
+    : 'Ticket board is working — no tickets waiting in the AI queue';
+}
+
+async function _activityTick() {
+  if (_activityTimer) { clearTimeout(_activityTimer); _activityTimer = null; }
+  // No Board entry (hidden by a privilege gate, or a page without the sidebar)
+  // → nothing to decorate, so don't poll at all.
+  if (!document.getElementById('tool-board-btn')) return;
+  if (!document.hidden) {
+    try {
+      const info = await _fetchAiActivity();
+      _activityErrors = 0;
+      const sig = JSON.stringify([!!info.running, Number(info.queue_length) || 0]);
+      if (sig !== _activitySig) { _activitySig = sig; _renderAiActivity(info); }
+    } catch (_) {
+      // Offline / 401 / endpoint missing — keep the last state, and stop
+      // hammering a server that clearly isn't answering.
+      if (++_activityErrors >= ACTIVITY_MAX_ERRORS) return;
+    }
+  }
+  _activityTimer = setTimeout(_activityTick, ACTIVITY_POLL_MS);
+}
+
+/** Re-check the indicator right away (e.g. straight after "Assign to AI"). */
+export function refreshAiActivity() { _activityTick(); }
+
+// Exposed for tests: the incremental update path the poll drives.
+export { _reloadDetail };
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) _activityTick();
+});
+
+if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', () => { _activityTick(); });
+  } else {
+    _activityTick();
+  }
+}
+
 // Capture in-progress editing + scroll so a re-render doesn't wipe them.
+//
+// The incremental update already leaves untouched nodes (and therefore focus,
+// selection and scroll) alone. This is the belt-and-braces pass for the cases
+// where a section genuinely has to be rebuilt: read the scroll offsets before
+// the update, put them back after.
 function _captureDetailState(modal) {
   const active = document.activeElement;
   const cInput = modal.querySelector('#bd-comment-input');
@@ -2238,12 +2808,16 @@ function _captureDetailState(modal) {
     descEditing: !!(dInput && dInput.style.display !== 'none'),
     descFocused: !!(dInput && active === dInput),
     scrollTop: body ? body.scrollTop : 0,
+    // Same follow-bottom rule for the dialog itself: parked at the end (where
+    // new comments land) it keeps up on its own; anywhere above that the
+    // reader's exact offset is what gets restored.
+    bodyAtBottom: _isAtBottom(body),
     // Live panes follow the stream, but only while the user is already at the
     // bottom — scrolling up to read something must not be undone 2s later.
     liveAtBottom: Object.fromEntries(
       [...modal.querySelectorAll('[data-live-scroll]')].map(el => [
         el.dataset.liveScroll,
-        el.scrollHeight - el.scrollTop - el.clientHeight <= 24,
+        el.scrollHeight - el.scrollTop - el.clientHeight <= _FOLLOW_BOTTOM_PX,
       ])),
     // Dragged/resized window position lives as inline styles on the content
     // element, which innerHTML replaces — carry it across the re-render.
@@ -2255,8 +2829,15 @@ function _captureDetailState(modal) {
   };
 }
 
-function _restoreDetailState(modal, st) {
+// `opts.incremental` = the dialog was morphed, not rebuilt. Then focus, caret,
+// unsaved input, edit mode and the window position are all still in the DOM
+// untouched, and re-applying them would be actively harmful (a focus() call
+// would yank the caret to the end of the text the user is editing). Only the
+// scroll offsets are re-asserted, in case a section had to be rebuilt.
+function _restoreDetailState(modal, st, opts) {
   if (!st) return;
+  const incremental = !!(opts && opts.incremental);
+  if (incremental) { _restoreDetailScroll(modal, st); return; }
   const content = modal.querySelector('.modal-content');
   if (content) {
     if (modal.classList.contains(FS_CLASS)) {
@@ -2287,8 +2868,21 @@ function _restoreDetailState(modal, st) {
   } else if (sInput && st.skillFocused) {
     sInput.focus();   // the focus handler reopens the dropdown, minus the new chip
   }
+  _restoreDetailScroll(modal, st);
+}
+
+// Put the scrollbars back exactly where the user had them. One rule for every
+// scroll container in the dialog — the body and each live output pane: at the
+// end before the update -> follow the new content to the end; anywhere above
+// that -> keep the exact offset, because that is someone reading.
+//
+// The body needs the same either/or as the panes. Restoring its captured
+// scrollTop unconditionally also undid the follow that _keepScroll had just
+// performed, so a reader parked at the newest comment watched the dialog
+// quietly fall behind the conversation.
+function _restoreDetailScroll(modal, st) {
   const body = modal.querySelector('.board-detail-body');
-  if (body) body.scrollTop = st.scrollTop;
+  if (body) body.scrollTop = st.bodyAtBottom ? body.scrollHeight : st.scrollTop;
   // A pane that is new (no prior entry) starts pinned to its newest output.
   modal.querySelectorAll('[data-live-scroll]').forEach(el => {
     const was = st.liveAtBottom ? st.liveAtBottom[el.dataset.liveScroll] : undefined;
@@ -2297,6 +2891,14 @@ function _restoreDetailState(modal, st) {
 }
 
 // Returns true if it actually re-rendered (data changed since last render).
+//
+// The update is applied INCREMENTALLY: the dialog is never replaced, so the
+// scroll container of the open ticket survives and the user keeps their place.
+// Two gates protect the reader:
+//   1. an unchanged signature returns early — no DOM write at all;
+//   2. a changed signature is morphed in, touching only the nodes whose
+//      rendered value actually differs, and the body's scrollTop is restored
+//      around it for the rare case a section has to be rebuilt.
 async function _reloadDetail(id) {
   if (_detailId !== id) return false;
   let data;
@@ -2306,11 +2908,14 @@ async function _reloadDetail(id) {
   if (!modal) return false;
   const sig = _detailSignature(data);
   if (sig === _detailSig) return false;   // nothing visible changed → don't flicker
-  const st = _captureDetailState(modal);
   _detailSig = sig;
-  modal.innerHTML = _detailHtml(data);
-  _bindDetailEvents(modal, data);          // backdrop-click listener stays on the persistent modal el
-  _restoreDetailState(modal, st);
+  const st = _captureDetailState(modal);
+  const body = modal.querySelector('.board-detail-body');
+  _keepScroll(body, () => {
+    _morphInto(modal, _detailHtml(data));
+  });
+  _bindDetailEvents(modal, data);          // binds only what the morph created
+  _restoreDetailState(modal, st, { incremental: true });
   return true;
 }
 
@@ -2361,7 +2966,7 @@ _maybeOpenFromHash();
 // ---------------------------------------------------------------------------
 
 const boardModule = {
-  openPanel, closePanel, togglePanel, isPanelOpen, refresh, openTicket,
+  openPanel, closePanel, togglePanel, isPanelOpen, refresh, openTicket, refreshAiActivity,
   openBoard: openPanel, closeBoard: closePanel, isBoardOpen: isPanelOpen,
 };
 export default boardModule;

@@ -54,6 +54,23 @@ def test_stage_preambles_route_document_deliverables():
     assert "manage_documents" in CORE_PREAMBLE["reviewer"]   # how to verify it
 
 
+def test_every_stage_is_pointed_at_the_code_graph():
+    """The harness builds a graph for all three stages — all three must know.
+
+    _ensure_code_graph() runs before every stage and again after the coder
+    writes, so the map is always there. Only the coder used to be told about it:
+    the formulator and reviewer explored 1300+ files by grep instead, and across
+    the whole live log history the agents called graphify exactly zero times.
+    """
+    from src.ticket_pipeline import CORE_PREAMBLE
+    for stage in ("formulator", "coder", "reviewer"):
+        preamble = CORE_PREAMBLE[stage]
+        assert "graphify query" in preamble, f"{stage} is never told the code graph exists"
+        # Agents once carried a skill's file-count guardrail for BUILDING a
+        # graph over to querying one, and went back to grepping by hand.
+        assert "no project-size limit" in preamble, f"{stage} may mistake query cost for build cost"
+
+
 def test_assembled_prompt_documents_formulator_tools():
     prompt = _assemble_prompt(set(_FORMULATOR_TOOLS))
     for tool in _FORMULATOR_TOOLS:

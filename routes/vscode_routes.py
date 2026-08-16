@@ -13,6 +13,15 @@ document, so a stripped prefix plus relative URLs resolves back through /vscode
 in the browser — this is the configuration code-server documents for sub-path
 hosting.
 
+TRAILING SLASH: the workbench document is served at BOTH /vscode and /vscode/,
+and a `<base href="/vscode/">` is injected into it so its relative URLs
+("./_static/...", serverBasePath ".") resolve the same either way. Redirecting
+/vscode -> /vscode/ instead is what the code-server docs suggest, but it cannot
+be relied on: Cloudflare (and other fronting proxies) normalise the trailing
+slash off the request before it reaches us, so the redirect target arrives back
+as /vscode and the browser loops until it gives up with ERR_TOO_MANY_REDIRECTS.
+Serving both forms removes the redirect, and with it the loop.
+
 SECURITY: code-server is a full IDE with an integrated terminal, so proxy access
 is RCE as the Odysseus user. Every route here — proxy included, on every single
 request, not just the initial document — is admin-gated exactly like
@@ -24,11 +33,11 @@ import asyncio
 import logging
 import os
 import re
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request, WebSocket
-from fastapi.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
 from core.middleware import require_admin
@@ -55,6 +64,10 @@ _BODY_METHODS = {"POST", "PUT", "PATCH"}
 # (Path=/vscode/foo) is left alone.
 _COOKIE_PATH_RE = re.compile(r"(;\s*[Pp]ath=)/(?=\s*(;|$))", re.IGNORECASE)
 _FRAME_ANCESTORS_RE = re.compile(r"frame-ancestors[^;]*", re.IGNORECASE)
+# Injection point for the <base> tag: right after the opening <head>.
+_HEAD_RE = re.compile(rb"<head[^>]*>", re.IGNORECASE)
+_HAS_BASE_RE = re.compile(rb"<base\b", re.IGNORECASE)
+_BASE_TAG = f'<base href="{PREFIX}/">'.encode("ascii")
 
 _client: httpx.AsyncClient | None = None
 
@@ -100,11 +113,13 @@ def _forward_headers(headers, upstream: str, drop: set[str]) -> dict[str, str]:
     return out
 
 
-def _response_headers(resp: httpx.Response) -> list[tuple[bytes, bytes]]:
+def _response_headers(resp: httpx.Response, path: str = "", drop: set[str] = frozenset()) -> list[tuple[bytes, bytes]]:
     """Upstream → client headers, with paths rewritten back under /vscode."""
     out: list[tuple[bytes, bytes]] = []
     for key, value in resp.headers.multi_items():
         low = key.lower()
+        if low in drop:
+            continue
         if low in _HOP_BY_HOP or low == "content-length":
             # content-length is re-derived by the ASGI layer; keeping the
             # upstream value risks a mismatch on any body we don't relay byte-exact.
@@ -120,26 +135,34 @@ def _response_headers(resp: httpx.Response) -> list[tuple[bytes, bytes]]:
             # Odysseus panel that is doing the framing.
             value = _FRAME_ANCESTORS_RE.sub("frame-ancestors 'self'", value)
         elif low == "location":
-            value = _rewrite_location(value)
+            value = _rewrite_location(value, path)
         elif low == "set-cookie":
             value = _COOKIE_PATH_RE.sub(r"\g<1>" + PREFIX + "/", value)
         out.append((key.encode("latin-1"), value.encode("latin-1")))
     return out
 
 
-def _rewrite_location(value: str) -> str:
-    """Put the stripped prefix back on a redirect target."""
+def _rewrite_location(value: str, path: str = "") -> str:
+    """Put the stripped prefix back on a redirect target.
+
+    `path` is the upstream path this response answered, which is what a relative
+    Location resolves against. code-server redirects relatively ("./?folder=x"
+    from its root), and letting that through unchanged would resolve against the
+    BROWSER's URL instead — off by one whole directory whenever the document is
+    at /vscode rather than /vscode/. Resolving it here makes every Location an
+    absolute path under the prefix, independent of the trailing slash.
+    """
     if value.startswith("//"):
         return value
-    if value.startswith("/"):
-        return value if value.startswith(PREFIX + "/") or value == PREFIX else PREFIX + value
     if value.startswith(("http://", "https://")):
         parts = urlsplit(value)
         tail = parts.path or "/"
         if parts.query:
             tail = f"{tail}?{parts.query}"
         return PREFIX + tail
-    return value
+    if not value.startswith("/"):
+        value = urljoin("/" + path, value)
+    return value if value.startswith(PREFIX + "/") or value == PREFIX else PREFIX + value
 
 
 def _ws_user(ws: WebSocket) -> str | None:
@@ -203,20 +226,17 @@ def setup_vscode_routes() -> APIRouter:
 
     # -- reverse proxy -----------------------------------------------------
 
-    @router.api_route(PREFIX, methods=["GET", "HEAD"], include_in_schema=False)
-    async def vscode_root(request: Request):
-        # The workbench resolves every asset relative to the document, so it
-        # must be served from a directory URL. Without the trailing slash the
-        # browser would resolve "./static/..." against "/" and 404 the app.
-        require_admin(request)
-        query = f"?{request.url.query}" if request.url.query else ""
-        return RedirectResponse(url=f"{PREFIX}/{query}", status_code=307)
+    _METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
 
-    @router.api_route(
-        PREFIX + "/{path:path}",
-        methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"],
-        include_in_schema=False,
-    )
+    @router.api_route(PREFIX, methods=_METHODS, include_in_schema=False)
+    async def vscode_root(request: Request):
+        # Served, NOT redirected to /vscode/ — a fronting proxy that normalises
+        # the trailing slash away turns that redirect into an infinite loop
+        # (see the module docstring). The injected <base> is what makes the
+        # workbench's relative URLs resolve from this slashless URL.
+        return await vscode_proxy(request, "")
+
+    @router.api_route(PREFIX + "/{path:path}", methods=_METHODS, include_in_schema=False)
     async def vscode_proxy(request: Request, path: str):
         require_admin(request)
         ok, error = await manager.ensure_running()
@@ -231,6 +251,12 @@ def setup_vscode_routes() -> APIRouter:
         if request.url.query:
             url = f"{url}?{request.url.query}"
         headers = _forward_headers(request.headers, upstream, _HOP_BY_HOP)
+        if "text/html" in request.headers.get("accept", ""):
+            # A navigation is the only response we rewrite (<base>), and
+            # rewriting means decoding first. Ask for it uncompressed so that
+            # never depends on us having a decoder for whatever encoding the
+            # browser advertised. Assets keep the browser's own accept-encoding.
+            headers["accept-encoding"] = "identity"
         # Only stream a body for methods that carry one — handing httpx an async
         # iterator forces Transfer-Encoding: chunked, and a chunked GET trips up
         # more than one HTTP stack.
@@ -244,10 +270,14 @@ def setup_vscode_routes() -> APIRouter:
             logger.warning("code-server proxy error for %s: %s", path, exc)
             return JSONResponse(status_code=502, content={"error": f"code-server unreachable: {exc}"})
 
+        if _is_html(resp):
+            # The workbench document is the one response we have to touch, to
+            # anchor its relative URLs with <base>. It is a single small page.
+            return await _html_with_base(resp, path)
         # aiter_raw() relays the body exactly as it arrived, so a gzipped
         # response keeps its content-encoding and is passed through undecoded
         # (Starlette's GZipMiddleware skips responses that already carry one).
-        return _streamed(resp)
+        return _streamed(resp, path)
 
     # -- websocket proxy ---------------------------------------------------
 
@@ -319,14 +349,62 @@ class _CloseUpstream:
         await self._resp.aclose()
 
 
-def _streamed(resp: httpx.Response) -> Response:
+def _streamed(resp: httpx.Response, path: str = "") -> Response:
     """StreamingResponse carrying the upstream's headers verbatim.
 
     Built by hand because Starlette's `headers=` dict collapses duplicates, and
     code-server can send more than one Set-Cookie.
     """
     out = StreamingResponse(resp.aiter_raw(), status_code=resp.status_code, background=_CloseUpstream(resp))
-    out.raw_headers = _response_headers(resp)
+    out.raw_headers = _response_headers(resp, path)
+    return out
+
+
+def _is_html(resp: httpx.Response) -> bool:
+    """An HTML document we can safely buffer, decode and rewrite.
+
+    An encoding we have no decoder for is relayed untouched instead: a document
+    without its <base> still loads from /vscode/, which beats failing the
+    request outright. Navigations ask upstream for `identity` precisely so the
+    workbench never lands here.
+    """
+    if "text/html" not in resp.headers.get("content-type", "").lower():
+        return False
+    return resp.headers.get("content-encoding", "").lower() in ("", "identity", "gzip", "deflate")
+
+
+def _inject_base(body: bytes) -> bytes:
+    """Anchor the document's relative URLs at PREFIX + "/".
+
+    code-server serves the workbench with everything relative to the document
+    ("./_static/...", serverBasePath "."), which only resolves correctly from a
+    directory URL. <base> states that directory outright, so the same document
+    works whether the browser is at /vscode or /vscode/ — and a fronting proxy
+    is free to normalise the trailing slash away.
+    """
+    if _HAS_BASE_RE.search(body):
+        return body   # upstream already declares one; two would be ignored anyway
+    match = _HEAD_RE.search(body)
+    if not match:
+        return body
+    return body[: match.end()] + _BASE_TAG + body[match.end():]
+
+
+async def _html_with_base(resp: httpx.Response, path: str) -> Response:
+    """Buffer an HTML response, inject <base>, and hand it over decoded.
+
+    aread() applies the upstream's content-encoding, so the bytes we rewrite are
+    real HTML rather than gzip. content-encoding is dropped to match, and
+    content-length is re-derived from the edited body.
+    """
+    try:
+        body = _inject_base(await resp.aread())
+    finally:
+        await resp.aclose()
+    out = Response(content=body, status_code=resp.status_code)
+    out.raw_headers = _response_headers(resp, path, drop={"content-encoding"}) + [
+        (b"content-length", str(len(body)).encode("latin-1"))
+    ]
     return out
 
 

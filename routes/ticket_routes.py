@@ -18,13 +18,26 @@ import uuid
 import logging
 from typing import Dict, Any, Optional, List
 
-from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi import APIRouter, File, HTTPException, Request, UploadFile
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
 from sqlalchemy import func
 
-from core.database import SessionLocal, Ticket, TicketComment, TicketEvent, TicketGroup, TICKET_STATUSES
+from core.database import (
+    SessionLocal, Ticket, TicketAttachment, TicketComment, TicketEvent, TicketGroup,
+    TICKET_STATUSES,
+)
 from src.auth_helpers import require_user
+from src.ticket_attachment_storage import (
+    delete_attachment_file,
+    load_attachment_file,
+    save_attachment_file,
+)
+from src.upload_limits import (
+    TICKET_ATTACHMENT_ALLOWED_TYPES,
+    TICKET_ATTACHMENT_MAX_BYTES,
+    format_byte_limit,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -245,6 +258,19 @@ def _clean_skill_list(value) -> list:
     return out
 
 
+def _queue_info(ticket_id: str) -> Dict[str, Any]:
+    """Queue state of a ticket ({queued, queue_position, queue_length}).
+
+    Imported lazily (and defensively): serialising a ticket must not fail just
+    because the pipeline module can't be imported in some context.
+    """
+    try:
+        from src.ticket_pipeline import get_queue_info
+        return get_queue_info(ticket_id)
+    except Exception:
+        return {"queued": False, "queue_position": None, "queue_length": 0}
+
+
 def _ticket_to_dict(t: Ticket, comment_count: Optional[int] = None) -> Dict[str, Any]:
     labels = None
     if t.labels:
@@ -287,6 +313,10 @@ def _ticket_to_dict(t: Ticket, comment_count: Optional[int] = None) -> Dict[str,
         "created_at": t.created_at.isoformat() + "Z" if t.created_at else None,
         "updated_at": t.updated_at.isoformat() + "Z" if t.updated_at else None,
     }
+    # "Assign to AI" queue state, so the UI can show an "In Queue: 2/5" badge.
+    # Computed fresh on every serialisation (the queue lives in memory) — never
+    # cached, so a position always reflects the queue at response time.
+    d.update(_queue_info(t.id))
     if comment_count is not None:
         d["comment_count"] = comment_count
     return d
@@ -320,6 +350,19 @@ def _event_to_dict(e: TicketEvent) -> Dict[str, Any]:
         "to_value": e.to_value,
         "actor": e.actor,
         "created_at": e.created_at.isoformat() + "Z" if e.created_at else None,
+    }
+
+
+def _attachment_to_dict(a: TicketAttachment) -> Dict[str, Any]:
+    return {
+        "id": a.id,
+        "ticket_id": a.ticket_id,
+        "file_name": a.original_name,
+        "mime_type": a.mime_type,
+        "size_bytes": a.size_bytes,
+        "uploaded_by": a.uploaded_by,
+        "url": f"/api/tickets/{a.ticket_id}/attachments/{a.id}/file",
+        "created_at": a.created_at.isoformat() + "Z" if a.created_at else None,
     }
 
 
@@ -498,6 +541,25 @@ def setup_ticket_routes(task_scheduler=None, upload_handler=None):
             "folders": list_workspace_folders(workspace),
         }
 
+    @router.get("/ai-activity")
+    def ai_activity(request: Request):
+        """Is the ticket board's AI working, and how many tickets wait in line?
+
+        Feeds the Board entry's sidebar indicator — the same pulsing dot Deep
+        Research shows while it runs, with the queue length where research puts
+        its round ("R1"). Deliberately tiny and count-only: the sidebar polls it
+        while the board panel is closed, so it must not serialise tickets.
+
+        Registered before the "/{ticket_id}" routes so the literal path isn't
+        captured as a ticket id.
+        """
+        _owner(request)
+        try:
+            from src.ticket_pipeline import board_activity
+            return board_activity()
+        except Exception:
+            return {"running": False, "active": 0, "queue_length": 0}
+
     @router.post("/groups")
     def create_group(request: Request, body: GroupCreate):
         user = _owner(request)
@@ -604,9 +666,16 @@ def setup_ticket_routes(task_scheduler=None, upload_handler=None):
                 .order_by(TicketEvent.created_at.asc())
                 .all()
             )
+            attachments = (
+                db.query(TicketAttachment)
+                .filter(TicketAttachment.ticket_id == ticket_id)
+                .order_by(TicketAttachment.created_at.asc())
+                .all()
+            )
             data = _ticket_to_dict(t, comment_count=len(comments))
             data["comments"] = [_comment_to_dict(c) for c in comments]
             data["history"] = [_event_to_dict(e) for e in events]
+            data["attachments"] = [_attachment_to_dict(a) for a in attachments]
             # Linked tickets: the origin this one came from + follow-ups derived from it.
             parent = None
             if getattr(t, "parent_id", None):
@@ -748,7 +817,8 @@ def setup_ticket_routes(task_scheduler=None, upload_handler=None):
         finally:
             db.close()
 
-        from src.ticket_pipeline import enroll_and_start, missing_config, is_active
+        from src.ticket_pipeline import (ai_queue_snapshot, enqueue_ticket_for_ai,
+                                         missing_config, is_active)
         # In-memory "busy" check — a stale persisted 'running' after a restart
         # must not lock the ticket out of re-assignment forever.
         if is_active(ticket_id):
@@ -757,11 +827,20 @@ def setup_ticket_routes(task_scheduler=None, upload_handler=None):
         if missing:
             raise HTTPException(400, "Not all AI agents are configured (Settings → Ticket AI Agents): "
                                      + ", ".join(missing))
-        ok = await enroll_and_start(ticket_id, user)
+        # Never start a second concurrent AI run: if an agent is already working
+        # on some ticket, this one waits in the FIFO queue and is started
+        # automatically once that run has fully finished.
+        ok = await enqueue_ticket_for_ai(ticket_id, user)
         if not ok:
             return JSONResponse(
                 {"ok": False, "error": "Too many active AI pipelines. Please wait a moment and try again."},
                 status_code=429,
+            )
+        current, waiting = ai_queue_snapshot()
+        if ticket_id in waiting:
+            return JSONResponse(
+                {"ok": True, "queued": True, "position": waiting.index(ticket_id) + 1},
+                status_code=202,
             )
         return JSONResponse({"ok": True, "stage": "formulator"}, status_code=202)
 
@@ -811,6 +890,13 @@ def setup_ticket_routes(task_scheduler=None, upload_handler=None):
             db.commit()
             _renumber_column(db, user, status)
             db.commit()
+            # A deleted ticket must not keep its slot in the AI queue — it would
+            # be dispatched later and start a run on a ticket that is gone.
+            try:
+                from src.ticket_pipeline import forget_ticket
+                forget_ticket(ticket_id)
+            except Exception:
+                logger.debug("ticket delete: queue cleanup failed", exc_info=True)
             return {"ok": True}
         finally:
             db.close()
@@ -890,6 +976,100 @@ def setup_ticket_routes(task_scheduler=None, upload_handler=None):
                 .all()
             )
             return {"history": [_event_to_dict(e) for e in events]}
+        finally:
+            db.close()
+
+    # ------------------------------------------------------------------ attachments
+    #
+    # Image attachments on tickets (e.g. a screenshot of a UI bug). Storage of
+    # the bytes reuses src/ticket_attachment_storage.py (itself built on the
+    # same secure_filename()/UUID-name pattern as the project's generic
+    # src/upload_handler.py); the DB row is a TicketAttachment, following the
+    # exact ORM style already used for TicketComment/TicketEvent above.
+
+    ALLOWED_ATTACHMENT_TYPES_MSG = ", ".join(sorted(TICKET_ATTACHMENT_ALLOWED_TYPES))
+
+    def _attachment_or_404(db, ticket_id: str, attachment_id: str) -> TicketAttachment:
+        a = db.query(TicketAttachment).filter(
+            TicketAttachment.id == attachment_id,
+            TicketAttachment.ticket_id == ticket_id,
+        ).first()
+        if not a:
+            raise HTTPException(404, "Attachment not found")
+        return a
+
+    @router.post("/{ticket_id}/attachments")
+    async def upload_attachment(request: Request, ticket_id: str, file: UploadFile = File(...)):
+        user = _owner(request)
+        db = SessionLocal()
+        try:
+            t = _get_owned(db, ticket_id, user)
+
+            content_type = (file.content_type or "").split(";")[0].strip().lower()
+            _, ext = os.path.splitext((file.filename or "").lower())
+            allowed_exts = TICKET_ATTACHMENT_ALLOWED_TYPES.get(content_type)
+            if not allowed_exts or ext not in allowed_exts:
+                raise HTTPException(
+                    400,
+                    "Unsupported file type. Allowed types: " + ALLOWED_ATTACHMENT_TYPES_MSG,
+                )
+
+            content = await file.read(TICKET_ATTACHMENT_MAX_BYTES + 1)
+            if len(content) > TICKET_ATTACHMENT_MAX_BYTES:
+                raise HTTPException(
+                    400,
+                    f"File exceeds {format_byte_limit(TICKET_ATTACHMENT_MAX_BYTES)} limit",
+                )
+            if not content:
+                raise HTTPException(400, "File is empty")
+
+            original_name = file.filename or "attachment"
+            stored_name = save_attachment_file(content, original_name, content_type)
+
+            attachment = TicketAttachment(
+                id=str(uuid.uuid4()),
+                ticket_id=t.id,
+                stored_name=stored_name,
+                original_name=original_name,
+                mime_type=content_type,
+                size_bytes=len(content),
+                uploaded_by=user,
+            )
+            db.add(attachment)
+            _log_event(db, ticket_id, "attached", user, to_value=original_name)
+            db.commit()
+            db.refresh(attachment)
+            return _attachment_to_dict(attachment)
+        finally:
+            db.close()
+
+    @router.get("/{ticket_id}/attachments/{attachment_id}/file")
+    def get_attachment_file(request: Request, ticket_id: str, attachment_id: str):
+        user = _owner(request)
+        db = SessionLocal()
+        try:
+            _get_owned(db, ticket_id, user)
+            a = _attachment_or_404(db, ticket_id, attachment_id)
+            try:
+                content = load_attachment_file(a.stored_name)
+            except (FileNotFoundError, ValueError):
+                raise HTTPException(404, "Attachment file not found")
+            return Response(content=content, media_type=a.mime_type)
+        finally:
+            db.close()
+
+    @router.delete("/{ticket_id}/attachments/{attachment_id}")
+    def delete_attachment(request: Request, ticket_id: str, attachment_id: str):
+        user = _owner(request)
+        db = SessionLocal()
+        try:
+            _get_owned(db, ticket_id, user)
+            a = _attachment_or_404(db, ticket_id, attachment_id)
+            delete_attachment_file(a.stored_name)
+            db.delete(a)
+            _log_event(db, ticket_id, "attachment_deleted", user, to_value=a.original_name)
+            db.commit()
+            return {"ok": True}
         finally:
             db.close()
 

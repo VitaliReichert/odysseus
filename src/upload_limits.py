@@ -59,6 +59,21 @@ STT_MAX_AUDIO_BYTES = read_byte_limit_env(
 ICS_MAX_BYTES = read_byte_limit_env(
     "ODYSSEUS_ICS_MAX_BYTES", 10 * 1024 * 1024
 )
+# Ticket image attachments (screenshots of UI bugs etc, routes/ticket_routes.py).
+# Spec calls out this exact limit (5 MB); still env-overridable like the others.
+TICKET_ATTACHMENT_MAX_BYTES = read_byte_limit_env(
+    "ODYSSEUS_TICKET_ATTACHMENT_MAX_BYTES", 5 * 1024 * 1024
+)
+
+# MIME type -> allowed file extensions for ticket image attachments. Anything
+# outside this allowlist is rejected with HTTP 400 (see upload_attachment()).
+TICKET_ATTACHMENT_ALLOWED_TYPES = {
+    "image/png": (".png",),
+    "image/jpeg": (".jpg", ".jpeg"),
+    "image/gif": (".gif",),
+    "image/webp": (".webp",),
+    "application/pdf": (".pdf",),
+}
 
 
 async def read_upload_limited(upload: UploadFile, limit: int, label: str = "Upload") -> bytes:

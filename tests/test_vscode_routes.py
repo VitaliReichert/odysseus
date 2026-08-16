@@ -87,13 +87,65 @@ def test_prefix_is_stripped_upstream(app):
     assert seen["url"] == "http://upstream:8080/stable-abc/static/out/vs/loader.js?v=1"
 
 
-def test_root_redirects_to_trailing_slash(app):
+def test_root_is_served_not_redirected_to_trailing_slash(app):
+    """The regression that broke the panel behind Cloudflare.
+
+    Redirecting /vscode -> /vscode/ is a loop wherever a fronting proxy
+    normalises the trailing slash off: the target comes straight back as
+    /vscode and the browser gives up with ERR_TOO_MANY_REDIRECTS. The document
+    has to be served from the slashless URL too.
+    """
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        return _resp(200, {"content-type": "text/html"}, b"<html><head></head></html>")
+
+    _fake_code_server(handler)
     resp = TestClient(app).get("/vscode?folder=/srv/code", follow_redirects=False)
 
-    # Without the trailing slash the browser resolves the workbench's relative
-    # asset URLs one level too high and the editor never loads.
-    assert resp.status_code == 307
-    assert resp.headers["location"] == "/vscode/?folder=/srv/code"
+    assert resp.status_code == 200
+    assert seen["url"] == "http://upstream:8080/?folder=/srv/code"
+
+
+def test_workbench_document_gets_a_base_tag(app):
+    _fake_code_server(
+        lambda request: _resp(
+            200,
+            {"content-type": "text/html; charset=utf-8"},
+            b'<html><head>\n<link href="./_static/x.css">\n</head></html>',
+        )
+    )
+    resp = TestClient(app).get("/vscode?folder=/srv/code")
+
+    # <base> is what lets "./_static/x.css" resolve to /vscode/_static/x.css
+    # from BOTH /vscode and /vscode/, so the trailing slash stops mattering.
+    assert b'<head><base href="/vscode/">' in resp.content
+
+
+def test_base_tag_is_not_injected_twice(app):
+    _fake_code_server(
+        lambda request: _resp(
+            200, {"content-type": "text/html"}, b'<html><head><base href="/elsewhere/"></head></html>'
+        )
+    )
+    resp = TestClient(app).get("/vscode/")
+
+    assert resp.content.count(b"<base") == 1
+
+
+def test_gzipped_html_is_decoded_before_injection(app):
+    body = gzip.compress(b"<html><head></head><body>workbench</body></html>")
+    _fake_code_server(
+        lambda request: _resp(200, {"content-type": "text/html", "content-encoding": "gzip"}, body)
+    )
+    resp = TestClient(app).get("/vscode/")
+
+    # The document is rewritten, so it can no longer claim to be gzipped —
+    # content-encoding has to go with it or the browser decodes garbage.
+    assert "content-encoding" not in {k.lower() for k in resp.headers}
+    assert b'<base href="/vscode/">' in resp.content
+    assert int(resp.headers["content-length"]) == len(resp.content)
 
 
 def test_redirect_location_is_rewritten_back_under_prefix(app):
@@ -101,6 +153,26 @@ def test_redirect_location_is_rewritten_back_under_prefix(app):
     resp = TestClient(app).get("/vscode/anything", follow_redirects=False)
 
     assert resp.headers["location"] == "/vscode/login?to=%2F"
+
+
+def test_relative_redirect_is_resolved_against_the_upstream_path(app):
+    """code-server redirects its root relatively, e.g. "./?folder=/src".
+
+    Passed through untouched that resolves against the BROWSER's URL, which is
+    one directory too high whenever the document is at /vscode rather than
+    /vscode/ — it would land on the Odysseus index instead of the editor.
+    """
+    _fake_code_server(lambda request: _resp(302, {"location": "./?folder=/srv/code"}))
+    resp = TestClient(app).get("/vscode", follow_redirects=False)
+
+    assert resp.headers["location"] == "/vscode/?folder=/srv/code"
+
+
+def test_relative_redirect_from_a_subpath_keeps_its_directory(app):
+    _fake_code_server(lambda request: _resp(302, {"location": "./login"}))
+    resp = TestClient(app).get("/vscode/stable-abc/page", follow_redirects=False)
+
+    assert resp.headers["location"] == "/vscode/stable-abc/login"
 
 
 def test_absolute_redirect_is_rewritten_to_local_prefix(app):
@@ -204,6 +276,9 @@ def test_proxy_requires_admin_on_every_request(monkeypatch):
     # Not just the document: a sub-resource fetched later must be gated too,
     # otherwise a non-admin could drive the editor's APIs directly.
     assert client.get("/vscode/").status_code == 403
+    # The slashless form serves the workbench rather than redirecting to it, so
+    # it is a way in of its own and has to carry the same gate.
+    assert client.get("/vscode").status_code == 403
     assert client.get("/vscode/stable-abc/static/main.js").status_code == 403
     assert client.get("/api/vscode/status").status_code == 403
     assert client.post("/api/vscode/start", json={}).status_code == 403
@@ -295,13 +370,18 @@ def test_non_vscode_paths_keep_the_strict_default():
 # --------------------------------------------------------------------------
 
 @pytest.mark.parametrize(
-    "value,expected",
+    "value,path,expected",
     [
-        ("/login", "/vscode/login"),
-        ("/vscode/login", "/vscode/login"),          # already prefixed — don't double it
-        ("//evil.example/x", "//evil.example/x"),    # protocol-relative: not ours to rewrite
-        ("./relative", "./relative"),
+        ("/login", "", "/vscode/login"),
+        ("/vscode/login", "", "/vscode/login"),          # already prefixed — don't double it
+        ("//evil.example/x", "", "//evil.example/x"),    # protocol-relative: not ours to rewrite
+        # Relative targets are resolved against the upstream path rather than
+        # passed through, so the result never depends on the browser sitting at
+        # /vscode/ instead of /vscode.
+        ("./relative", "", "/vscode/relative"),
+        ("./relative", "stable-abc/page", "/vscode/stable-abc/relative"),
+        ("../up", "stable-abc/page", "/vscode/up"),
     ],
 )
-def test_rewrite_location(value, expected):
-    assert vsr._rewrite_location(value) == expected
+def test_rewrite_location(value, path, expected):
+    assert vsr._rewrite_location(value, path) == expected

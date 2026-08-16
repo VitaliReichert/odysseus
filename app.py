@@ -1063,6 +1063,17 @@ async def _startup_event():
         _startup_tasks.append(start_bg_monitor())
     except Exception as _e:
         logger.warning("Failed to start background-job monitor: %s", _e)
+    # The ticket board's "Assign to AI" queue lives in memory. Rebuild it from
+    # the tickets themselves, or a restart silently drops everyone who was
+    # waiting and leaves the interrupted run looking busy forever.
+    async def _restore_ticket_ai_queue():
+        try:
+            from src.ticket_pipeline import restore_ai_queue
+            await restore_ai_queue()
+        except Exception as _e:
+            logger.warning("Ticket AI queue restore failed (non-critical): %s", _e)
+
+    _startup_tasks.append(asyncio.create_task(_restore_ticket_ai_queue()))
     # MCP servers can be slow or blocked by local tooling. Connect them after
     # the web server is accepting traffic instead of delaying the whole UI.
     async def _startup_mcp_connections():
@@ -1272,6 +1283,15 @@ async def _startup_event():
 
 async def _shutdown_event():
     logger.info("Application shutting down...")
+    # Close the ticket AI queue FIRST. Cancelling the active pipeline (which
+    # uvicorn does right after this) runs its finally, and that would otherwise
+    # dispatch the next queued ticket into a process that is already gone — the
+    # ticket lands in "Working", is marked running and then dies with it.
+    try:
+        from src.ticket_pipeline import shutdown_ai_queue
+        shutdown_ai_queue()
+    except Exception as e:
+        logger.debug(f"Ticket AI queue shutdown skipped: {e}")
     if upload_cleanup_task:
         upload_cleanup_task.cancel()
         try:

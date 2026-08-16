@@ -27,6 +27,7 @@ import calendarModule from './js/calendar.js';
 import notesModule from './js/notes.js';
 import boardModule from './js/board.js';
 import vscodeModule from './js/vscode.js';
+import shellModule from './js/shell.js';
 import adminModule from './js/admin.js';
 import settingsModule from './js/settings.js';
 // Eagerly bind unified minimize/restore behavior across all tool modals.
@@ -175,6 +176,7 @@ function initRailHoverLabels() {
     'rail-tasks': 'Tasks',
     'rail-board': 'Board',
     'rail-vscode': 'VS Code',
+    'rail-shell': 'Shell',
     'rail-theme': 'Theme',
     'rail-settings': 'Settings',
   };
@@ -1123,6 +1125,15 @@ function initializeEventListeners() {
     });
   }
 
+  // Shell tool button. Stays hidden until the auth check below confirms
+  // admin — /api/shell/* routes 403 for everyone else anyway.
+  const toolShellBtn = el('tool-shell-btn');
+  if (toolShellBtn) {
+    toolShellBtn.addEventListener('click', () => {
+      if (shellModule) shellModule.togglePanel();
+    });
+  }
+
   // URL-based panel routing — bookmark /calendar, /notes, /cookbook etc
   // and the matching tool opens automatically on page load.
   const urlPath = window.location.pathname;
@@ -1342,6 +1353,9 @@ function initializeEventListeners() {
       // launcher to a regular user would only offer them a dead end.
       if (d.is_admin) {
         document.querySelectorAll('.vscode-admin-entry').forEach(elm => { elm.style.display = ''; });
+        // Same reasoning for the Shell tool: it is a thin GUI over
+        // /api/shell/exec and /api/shell/stream, both admin-only server-side.
+        document.querySelectorAll('.shell-admin-entry').forEach(elm => { elm.style.display = ''; });
       }
       const userBarName = el('user-bar-name');
       const userBarAvatar = el('user-bar-avatar');
@@ -3691,6 +3705,7 @@ function startOdysseusApp() {
     'rail-tasks':     'tool-tasks-btn',
     'rail-board':     'tool-board-btn',
     'rail-vscode':    'tool-vscode-btn',
+    'rail-shell':     'tool-shell-btn',
     'rail-calendar':  'tool-calendar-btn',
     'rail-notes':     'tool-notes-btn',
     'rail-memory':    'tool-memory-btn',

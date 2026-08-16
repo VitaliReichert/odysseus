@@ -94,7 +94,12 @@ RUN pip install --no-cache-dir python-magic==0.4.27
 # would fail on import without it. Pinned so a rebuild cannot silently change
 # the agent's tooling, and the version check fails the BUILD rather than
 # leaving a broken binary to be discovered mid-ticket.
-ARG GRAPHIFY_VERSION=0.8.51
+#
+# Keep this in step with the graphify you run on the host against the same
+# checkout: the AST cache lives under graphify-out/cache/ast/v<version>/, so two
+# versions taking turns on one workspace invalidate each other and every run
+# re-extracts the whole tree.
+ARG GRAPHIFY_VERSION=0.9.43
 RUN python -m venv /opt/graphify \
     && /opt/graphify/bin/pip install --no-cache-dir "graphifyy==${GRAPHIFY_VERSION}" \
     && ln -s /opt/graphify/bin/graphify /usr/local/bin/graphify \

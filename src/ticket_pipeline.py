@@ -39,7 +39,7 @@ import os
 import re
 import time
 import uuid
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from src.constants import TICKET_DEBUG_STATS
 
@@ -129,6 +129,26 @@ def _stage_effort(stage: str) -> str:
         return ""
     return _STAGE_DEFAULT_EFFORT.get(stage, "")
 
+# Orientation shared by every stage that reads the project — all three do.
+# _ensure_code_graph() builds the graph before each stage's first round and
+# rebuilds it after the coder writes, so "the graph is there" is a promise the
+# harness keeps rather than something the agent has to arrange.
+#
+# The explicit "querying has no size limit" line is load-bearing: agents that
+# had once seen a skill's file-count guardrail for BUILDING a graph carried the
+# limit over to querying and went back to grepping the tree by hand.
+_GRAPH_ORIENTATION = (
+    "ORIENT WITH `graphify` BEFORE YOU GREP: the workspace already has a current code knowledge "
+    "graph — the system builds it before you start and refreshes it after every code change, so you "
+    "never need to create it. `graphify query \"<question>\"` returns a scoped subgraph — the files, "
+    "symbols and relationships that answer it — which is far cheaper and more complete than grepping "
+    "your way through the tree. Use `graphify explain \"<concept>\"` for one concept and "
+    "`graphify path \"<A>\" \"<B>\"` for how two things connect. Querying is a local read: it costs no "
+    "API calls, needs no setup, and has no project-size limit — any file-count guardrail you may have "
+    "read about governs BUILDING a graph, which is already done for you. Fall back to grep for exact "
+    "strings, or when the graph comes up short.\n"
+)
+
 # Fixed, NON-editable core-task preamble prepended to each stage's editable
 # system prompt. Encodes each role's invariant so the operator's prompt can only
 # refine, never subvert, the role.
@@ -148,6 +168,9 @@ CORE_PREAMBLE = {
         "Just do not modify the project files in the workspace: your deliverable is the spec, not code. "
         "Leave git alone: do not read the git history or run git commands — ground the spec in the "
         "files as they are on disk right now; commits are exclusively the user's business.\n"
+        + _GRAPH_ORIENTATION +
+        "The paths, function and class names the graph gives you are exactly what the spec's Context "
+        "and Steps must name, so this is the cheapest way to write a spec that cites real code.\n"
         "If the ticket refers to earlier work or assumes context you cannot see ('again', 'like "
         "before', 'you installed the wrong package') use ticket_lookup: list the board, then view "
         "the relevant ticket(s) — their descriptions, comments and history — and carry the facts "
@@ -208,14 +231,9 @@ CORE_PREAMBLE = {
         "GIT IS OFF-LIMITS: never commit, branch, tag, push or otherwise touch git — the user alone "
         "decides if and when anything is committed. Do not read the git history for context either; "
         "everything you need is in the spec and the files on disk.\n"
-        "ORIENT WITH `graphify` BEFORE YOU GREP: the workspace already has a current code knowledge "
-        "graph — the system builds it before you start and refreshes it when you finish, so you never "
-        "need to create it. `graphify query \"<question>\"` returns a scoped subgraph — the files, "
-        "symbols and relationships that answer it — which is far cheaper and more complete than "
-        "grepping your way through the tree. Use `graphify explain \"<concept>\"` for one concept and "
-        "`graphify path \"<A>\" \"<B>\"` for how two things connect. Only if you have rewritten a lot "
-        "mid-run and need an up-to-date map is `graphify update .` worth a step. Fall back to grep for "
-        "exact strings, or when the graph comes up short.\n"
+        + _GRAPH_ORIENTATION +
+        "Only if you have rewritten a lot mid-run and need an up-to-date map is `graphify update .` "
+        "worth a step — the system refreshes it for you once you finish.\n"
         "WORKING NOTES — your only memory between runs: the workspace holds a file "
         f"`{NOTES_FILENAME}`. READ IT FIRST (it may not exist yet — that is fine, create it). It is "
         "what earlier runs learned about this project: how it is laid out, its conventions, what was "
@@ -236,6 +254,10 @@ CORE_PREAMBLE = {
         "The shell is not sandboxed: installing tools or dependencies on the system that you need to "
         "run the code or its tests (pip/apt-get/npm install) is allowed and encouraged — never fail a "
         "criterion just because a dependency was missing on your side.\n"
+        + _GRAPH_ORIENTATION +
+        "The graph was rebuilt from the coder's finished work, so it already reflects what you are "
+        "reviewing — use it to find every call site an acceptance criterion touches before judging "
+        "one in isolation.\n"
         "GIT IS NOT EVIDENCE: never use git (log, diff, show, status, blame) to judge the work. "
         "Nothing in this pipeline commits — the user alone manages commits — so a clean working tree "
         "or an unrelated last commit says NOTHING about what the coder did. Judge only the files as "
@@ -288,6 +310,19 @@ CORE_PREAMBLE = {
 # same verdict — the ticket cycles until the retry counters run out and it
 # parks as "check manually". Removing the verdict at the source is the fix;
 # the routing guard below is the belt-and-braces half.
+def _respec_available() -> bool:
+    """Is 'VERDICT: RESPEC' a real route on this run?
+
+    Only if a Formulator exists to act on it. Single source of truth for all
+    THREE places a RESPEC can be produced — the reviewer's own preamble, the
+    out-of-steps grace task, and the ``_extract_verdict`` fallback grader.
+    Wiring the fact into only one of them is what kept the verdict alive: every
+    RESPEC this board has ever recorded came from the fallback grader, whose
+    prompt hard-coded the four-verdict menu and never learned the stage was off.
+    """
+    return bool(get_stage_config("formulator").get("enabled"))
+
+
 _REVIEWER_NO_FORMULATOR_NOTE = (
     "\n\nPIPELINE FACT — THERE IS NO FORMULATOR IN THIS RUN. The 'Specification' you are given is the "
     "ticket exactly as a human wrote it: prose, often informal, with no explicit acceptance-criteria "
@@ -310,12 +345,23 @@ _GRACE_TASK = {
         "Output only the specification."
     ),
     "coder": "Summarize what you changed and what is still pending, as short bullet points.",
-    "reviewer": (
-        "Give your final review NOW from what you inspected: one MET/NOT MET line per acceptance "
-        "criterion, then end with 'VERDICT: PASS', 'VERDICT: FAIL', 'VERDICT: CHANGES' or "
-        "'VERDICT: RESPEC' (spec unusable). If you could not verify enough, use VERDICT: CHANGES."
-    ),
+    # Built per run: with no Formulator, offering RESPEC here would hand the
+    # ticket a verdict the routing can only park on.
+    "reviewer": None,
 }
+
+
+def _grace_task(stage: str) -> str:
+    if stage != "reviewer":
+        return _GRACE_TASK.get(stage) or (
+            "Summarize what you accomplished and what's still pending. Be concise.")
+    verdicts = "'VERDICT: PASS', 'VERDICT: FAIL' or 'VERDICT: CHANGES'"
+    if _respec_available():
+        verdicts += " or 'VERDICT: RESPEC' (spec unusable)"
+    return (
+        "Give your final review NOW from what you inspected: one MET/NOT MET line per acceptance "
+        f"criterion, then end with {verdicts}. If you could not verify enough, use VERDICT: CHANGES."
+    )
 
 # Per-role tool allowlists (exact set exposed to the model). The coder set is
 # assembled at runtime from TASK_DEFAULT_SHELL_TOOLS. The reviewer can run tests
@@ -348,6 +394,28 @@ _active_lock = asyncio.Lock()
 _model_sem = asyncio.Semaphore(1)         # one model-backed run at a time
 _bg_tasks: Set[asyncio.Task] = set()      # strong refs so tasks aren't GC'd mid-run
 _pipeline_tasks: Dict[str, asyncio.Task] = {}   # ticket_id -> its running pipeline task (for stop())
+
+# ── "Assign to AI" queue (one AI run at a time) ─────────────────────────────
+# "Assign to AI" never starts a second concurrent run: while an AI agent is
+# working on a ticket, every further assignment waits here in FIFO order and is
+# dispatched only once no agent is working on any ticket anymore. The slot is
+# released in _run_pipeline's finally — normal end, error and stop/cancel alike
+# — so the queue can never deadlock.
+#
+# The FIFO is in memory for speed, but MIRRORED into each waiting ticket's
+# pipeline_state ("ai_queued_at": epoch seconds). It has to be: a restart used
+# to drop everyone who was waiting without a trace — the tickets kept sitting on
+# the board with no badge, no comment and no run, forever. `restore_ai_queue()`
+# rebuilds the FIFO from those markers at startup and picks the interrupted run
+# back up, so a restart costs time, not the queue.
+_ai_queue: List[Tuple[str, Optional[str]]] = []   # FIFO of (ticket_id, owner) waiting for the AI
+_ai_current: Optional[str] = None                 # ticket the AI works on right now (None = idle)
+_ai_shutting_down = False                         # set on shutdown: never dispatch into a dying process
+
+# How often a run may be picked up again automatically after the process died
+# under it. Bounded on purpose: if the run itself is what kills the process
+# (OOM), an unbounded resume is a crash loop that bills API tokens every round.
+MAX_RESTART_RESUMES = 2
 
 
 def _spawn(coro) -> asyncio.Task:
@@ -886,7 +954,7 @@ def _stage_system_prompt(stage: str, cfg: Dict) -> str:
     re-enable a route the run has no stage for.
     """
     system = CORE_PREAMBLE[stage] + ("\n\n" + cfg["system_prompt"].strip() if cfg.get("system_prompt") else "")
-    if stage == "reviewer" and not get_stage_config("formulator").get("enabled"):
+    if stage == "reviewer" and not _respec_available():
         system += _REVIEWER_NO_FORMULATOR_NOTE
     return system
 
@@ -1038,7 +1106,27 @@ async def _run_agent(
             live.note("no text from the run — asking the model for a closing summary")
         try:
             from src.task_endpoint import task_llm_call_async
-            grace = "You ran out of steps. "
+            # A run ends with no text for several reasons; running out of rounds
+            # is only one of them (a round that returns tool calls and no prose
+            # is the common other). `exhausted` is the only honest signal for
+            # which one happened — say what actually happened, and nothing else.
+            #
+            # Asserting "You ran out of steps" unconditionally was a lie the
+            # model then repeated as fact: reviews came back headed "partial
+            # verification — step budget exhausted" at round 21 of 50, hedged to
+            # VERDICT: CHANGES on those grounds, and bounced the ticket into
+            # another coder round over a budget that was never touched.
+            rounds = int((usage or {}).get("rounds") or 0)
+            spent = f" after {rounds} of {max_rounds} rounds" if rounds else ""
+            if exhausted:
+                grace = f"You ran out of steps — all {max_rounds} rounds are used up. "
+            else:
+                grace = (
+                    f"Your run ended{spent} without you writing any answer text. Your step "
+                    "budget was NOT exhausted and nothing cut this run short — do not describe "
+                    "it as running out of steps, hitting a budget, or being interrupted, and do "
+                    "not hedge your conclusion on those grounds. Base it on the evidence below. "
+                )
             grace += (
                 "Here's what your tools returned:\n" + "\n".join(tool_results[-5:])
                 if tool_results else "No tool results were captured."
@@ -1207,35 +1295,64 @@ def _review_feedback(text: str) -> str:
 _VERDICT_WORD_RE = re.compile(r"\b(pass|fail|changes|respec)\b", re.I)
 
 
+def _is_a_review(text: str) -> bool:
+    """Does this text actually contain a review, or just the run's opening line?
+
+    The point of ``_extract_verdict`` is a reviewer that judged the work and
+    forgot the VERDICT line. A run that ended after its first sentence judged
+    nothing — grading THAT is not classification, it is invention, and it
+    reliably invents the same answer: the grader is handed a spec with no
+    acceptance criteria (there is no Formulator to write them), and its menu
+    defines RESPEC as exactly "no verifiable criteria". Every RESPEC on this
+    board was produced this way, each from a single line of narration.
+    """
+    body = "\n".join(ln for ln in (text or "").splitlines()
+                     if not _VERDICT_RE.match(ln) and not _EXTRA_RE.match(ln)).strip()
+    if re.search(r"(?im)^\s*(not\s+)?met\b|REQUIRED CHANGES|SPEC PROBLEMS", body):
+        return True
+    return len(body) >= 200
+
+
 async def _extract_verdict(ticket_id: str, owner: Optional[str], review_text: str) -> Optional[str]:
     """Second-chance verdict: ask the reviewer model to classify its own review.
 
     Small local models often review correctly but forget the required
     ``VERDICT:`` line (or return only a tool call). Rather than read that as
     CHANGES and loop the coder, ask once — tersely — for a single-word verdict.
-    Returns 'PASS'|'FAIL'|'CHANGES' or None if the model still gives nothing.
+    Returns 'PASS'|'FAIL'|'CHANGES' (plus 'RESPEC' only where a Formulator can
+    act on it) or None when there is nothing to classify.
     """
     resolved = _resolve_stage("reviewer", owner)
     if not resolved:
         return None
+    review = (review_text or "").strip()
+    if not _is_a_review(review):
+        logger.info("ticket_pipeline: reviewer wrote no review (%d chars) — not grading it",
+                    len(review))
+        return None
     chat_url, model, headers = resolved
     snap = _ticket_snapshot(ticket_id, owner) or {}
     spec = (snap.get("description") or "").strip()
-    review = (review_text or "").strip()
-    if _looks_empty(review):
-        review = "(the reviewer produced no written notes)"
     # Tail-cut the review, not head-cut: the reviewer's conclusion (NOT MET
     # lines, REQUIRED CHANGES/SPEC PROBLEMS) sits at the END of its notes.
     if len(review) > 4000:
         review = "[… start truncated]\n" + review[-4000:].lstrip()
+    # The menu decides what can come back. With no Formulator, listing RESPEC —
+    # defined as "no verifiable criteria", which is the normal state of a
+    # hand-written ticket — invites the one verdict the routing can only park on.
+    respec = _respec_available()
+    words = "PASS, FAIL, CHANGES" + (", RESPEC" if respec else "")
+    respec_def = (" RESPEC = the specification itself is unusable "
+                  "(no verifiable criteria / not an implementable spec)." if respec else
+                  " Judge the IMPLEMENTATION, not the specification: this ticket is a human's "
+                  "own prose and is not expected to have an acceptance-criteria section.")
     prompt = (
         "Grade whether a coding task was correctly implemented.\n\n"
         f"SPECIFICATION:\n{spec[:3000]}\n\n"
         f"REVIEWER NOTES:\n{review}\n\n"
-        "Answer with EXACTLY ONE WORD on a single line — one of: PASS, FAIL, CHANGES, RESPEC.\n"
+        f"Answer with EXACTLY ONE WORD on a single line — one of: {words}.\n"
         "PASS = spec fully and correctly implemented. FAIL = not implemented or broken. "
-        "CHANGES = mostly done but needs fixes. RESPEC = the specification itself is unusable "
-        "(no verifiable criteria / not an implementable spec). Output only the word."
+        "CHANGES = mostly done but needs fixes." + respec_def + " Output only the word."
     )
     try:
         from src.task_endpoint import task_llm_call_async
@@ -1533,7 +1650,7 @@ async def _run_stage(stage: str, ticket_id: str, owner: Optional[str],
             system=system, user=user, chat_url=chat_url, model=model, headers=headers,
             owner=owner, workspace=workspace, relevant=relevant, disabled=disabled,
             max_rounds=max_rounds,
-            grace_task=_GRACE_TASK.get(stage, "Summarize what you accomplished and what's still pending. Be concise."),
+            grace_task=_grace_task(stage),
             tool_timeout=tool_timeout,
             live=live,
         )
@@ -1630,8 +1747,12 @@ async def _drive(ticket_id: str, owner: Optional[str]) -> None:
             if spec is None:
                 spec = _extract_spec(text)
             if spec is None and not synthesis_tried and not _looks_empty(text):
-                # Rescue: the run ended mid-exploration with no spec at all.
-                spec = _extract_spec(await _spec_rescue(ticket_id, owner, text))
+                # Rescue: the run ended mid-exploration with no spec at all —
+                # which is not the same as running out of rounds. Pass the real
+                # signal; the default would tell the model it was cut off and
+                # get a spec hedged around a limit it never hit.
+                spec = _extract_spec(await _spec_rescue(
+                    ticket_id, owner, text, out_of_steps=exhausted))
             if spec:
                 _set_description(ticket_id, owner, spec, name)
                 _post_comment(ticket_id, name, "✎ Ticket reformulated (core task unchanged). → Ready\n" + _full(spec), meta=meta)
@@ -1719,9 +1840,12 @@ async def _drive(ticket_id: str, owner: Optional[str]) -> None:
                 else:
                     _post_comment(
                         ticket_id, name,
-                        "⚠️ The reviewer model did not return a usable VERDICT. Pipeline paused in Reviewable.\n"
-                        "Tip: pick a more reliable/larger model for the reviewer (e.g. a qwen3 model), "
-                        "or increase num_ctx on the Ollama server.",
+                        "⚠️ The Reviewer produced no usable review — it ended without MET/NOT MET lines "
+                        "and without a VERDICT. Nothing is inferred from that: the ticket stays in "
+                        "Reviewable rather than being given a made-up verdict.\n"
+                        "Check the run's rounds and the endpoint's context length (a stage prompt that "
+                        "gets trimmed loses the output format it was told to follow), then re-assign to "
+                        "AI.\n" + _full(text),
                         meta=meta,
                     )
                     _update_state(ticket_id, owner, status="error", stage=None)
@@ -1840,13 +1964,20 @@ def _skip_stage(ticket_id: str, owner: Optional[str], stage: str) -> Optional[st
 async def _run_pipeline(ticket_id: str, owner: Optional[str]) -> None:
     """Claim the ticket and drive it through the pipeline (one at a time)."""
     async with _active_lock:
-        if ticket_id in _active:
-            logger.info("ticket_pipeline: %s already in flight, skipping duplicate", ticket_id[:8])
-            return
-        _active.add(ticket_id)
-        task = asyncio.current_task()
-        if task is not None:
-            _pipeline_tasks[ticket_id] = task
+        duplicate = ticket_id in _active
+        if not duplicate:
+            _active.add(ticket_id)
+            task = asyncio.current_task()
+            if task is not None:
+                _pipeline_tasks[ticket_id] = task
+    if duplicate:
+        # Somebody else is already driving this ticket. Bail out — but through
+        # the same slot release as every other exit, or the AI slot stays taken
+        # by a run this task never owned and the whole queue wedges for good.
+        logger.info("ticket_pipeline: %s already in flight, skipping duplicate", ticket_id[:8])
+        _release_ai_slot(ticket_id)
+        await start_next_if_idle()
+        return
     try:
         # stop() may have raced the spawn (requested before this task ever ran) —
         # honour it instead of resurrecting a pipeline the user just stopped.
@@ -1867,6 +1998,21 @@ async def _run_pipeline(ticket_id: str, owner: Optional[str]) -> None:
         async with _active_lock:
             _active.discard(ticket_id)
             _pipeline_tasks.pop(ticket_id, None)
+        # The whole pipeline run for this ticket is over here — all stages done,
+        # and on the error/cancel paths too, so no AI agent is working on it any
+        # more. Free the single AI slot and hand the baton to the next ticket
+        # waiting in the "Assign to AI" queue. In a finally on purpose: a run
+        # that throws must not wedge the queue.
+        _release_ai_slot(ticket_id)
+        try:
+            await start_next_if_idle()
+        except asyncio.CancelledError:
+            # This task is being cancelled again mid-cleanup — the queue must
+            # still move on, so retry the dispatch from a fresh task.
+            _spawn(start_next_if_idle())
+            raise
+        except Exception:
+            logger.exception("ticket_pipeline: dispatching the next queued ticket failed")
 
 
 # ── Public API ───────────────────────────────────────────────────────────────
@@ -1909,36 +2055,344 @@ async def stop(ticket_id: str, owner: Optional[str]) -> bool:
     """Stop the AI pipeline for a ticket. Returns True if anything was stopped.
 
     Cancels the in-flight asyncio task (the CancelledError handler in
-    _run_pipeline records the stop). If no task is in flight but the persisted
-    state still says queued/running (e.g. stale after a restart), just mark the
-    state stopped so the ticket unlocks for re-assignment.
+    _run_pipeline records the stop). A ticket that only WAITS in the "Assign to
+    AI" queue has no task — it is taken out of the queue instead, otherwise Stop
+    would answer "nothing is running" while the badge keeps counting down and
+    the run starts later anyway. If neither applies but the persisted state
+    still says queued/running (e.g. stale after a restart), just mark the state
+    stopped so the ticket unlocks for re-assignment.
     """
     async with _active_lock:
         task = _pipeline_tasks.get(ticket_id)
     if task is not None and not task.done():
         task.cancel()
         return True
+    if _forget_queued(ticket_id, owner):
+        # Waiting, not running: drop the resume intent too, so a later restart
+        # does not resurrect the run the user just took off the queue.
+        _update_state(ticket_id, owner, status="stopped", stage=None, feedback=None,
+                      live=None, ai_resume=None, ai_queued_at=None)
+        _post_comment(ticket_id, "System", "⏹️ Taken out of the AI queue.")
+        return True
     state = _get_state(ticket_id, owner)
     if state.get("status") in ("queued", "running"):
-        _update_state(ticket_id, owner, status="stopped", stage=None, feedback=None)
+        # `live` too: without it a killed run keeps its last progress block and
+        # the card goes on looking like an agent is typing in it.
+        _update_state(ticket_id, owner, status="stopped", stage=None, feedback=None,
+                      live=None, ai_resume=None)
         _post_comment(ticket_id, "System", "⏹️ AI pipeline stopped.")
         return True
     return False
+
+
+def ai_queue_snapshot() -> Tuple[Optional[str], List[str]]:
+    """(ticket the AI is working on right now, ticket ids waiting in FIFO order)."""
+    return _ai_current, [tid for tid, _ in _ai_queue]
+
+
+def get_queue_info(ticket_id) -> Dict[str, Any]:
+    """Queue state of one ticket, for the UI badge ("In Queue: 2/5").
+
+    Returns ``{"queued": bool, "queue_position": int | None, "queue_length": int}``:
+
+    * ``queue_length`` — how many tickets wait in the queue right now; the
+      ticket the AI is currently working on is NOT counted (it no longer waits).
+    * waiting ticket -> ``queued=True`` and ``queue_position`` = its 1-based
+      place in processing order (the one dispatched next has position 1).
+    * anything else (never assigned, running right now, already finished, or an
+      id nobody has ever seen) -> ``queued=False`` and ``queue_position=None``.
+
+    Never raises for an unknown/None ticket id — the serialiser calls this for
+    every ticket on the board.
+    """
+    waiting = [tid for tid, _ in _ai_queue]
+    length = len(waiting)
+    try:
+        position = waiting.index(ticket_id) + 1
+    except ValueError:
+        return {"queued": False, "queue_position": None, "queue_length": length}
+    return {"queued": True, "queue_position": position, "queue_length": length}
+
+
+def board_activity() -> Dict[str, Any]:
+    """Global "is the ticket board working right now" state for the sidebar dot.
+
+    The board's sidebar entry shows the same pulsing dot Deep Research uses
+    while it works, plus the number of tickets waiting in the "Assign to AI"
+    queue. Both facts are global (one AI slot for the whole board), so this is
+    deliberately a count-only snapshot — no ticket ids, nothing owner-specific:
+
+    * ``running`` — an AI agent is working on some ticket right now (a stage is
+      in flight, or the single AI slot is taken).
+    * ``active`` — how many pipelines have a stage in flight.
+    * ``queue_length`` — how many tickets wait in the FIFO queue; the ticket
+      being worked on is NOT counted (it no longer waits).
+    """
+    return {
+        "running": bool(_active) or _ai_current is not None,
+        "active": len(_active),
+        "queue_length": len(_ai_queue),
+    }
+
+
+def _release_ai_slot(ticket_id: str) -> None:
+    """Free the single AI slot — but only if ``ticket_id`` still holds it."""
+    global _ai_current
+    if _ai_current == ticket_id:
+        _ai_current = None
+
+
+def _mark_waiting(ticket_id: str, owner: Optional[str]) -> None:
+    """Persist "this ticket waits in the AI queue" so a restart can rebuild the FIFO."""
+    try:
+        _update_state(ticket_id, owner, ai_queued_at=time.time())
+    except Exception:
+        logger.debug("ticket_pipeline: could not persist the queue marker", exc_info=True)
+
+
+def _forget_queued(ticket_id: str, owner: Optional[str] = None) -> bool:
+    """Take a ticket out of the waiting FIFO (in memory). True if it was waiting.
+
+    The persisted marker is cleared by the caller's own state write — every
+    caller writes state anyway, and the dispatch path folds it into
+    ``enroll_and_start``.
+    """
+    before = len(_ai_queue)
+    _ai_queue[:] = [entry for entry in _ai_queue if entry[0] != ticket_id]
+    return len(_ai_queue) != before
+
+
+def forget_ticket(ticket_id: str) -> None:
+    """A ticket is gone (deleted) — drop it from the queue.
+
+    Only the in-memory FIFO: the row is deleted, so there is no marker left to
+    clear, and an in-flight run for it is left to end on its own (this runs in a
+    request worker thread, where cancelling an event-loop task is not safe).
+    """
+    if _forget_queued(ticket_id):
+        logger.info("ticket_pipeline: deleted ticket %s removed from the AI queue", ticket_id[:8])
+
+
+async def start_next_if_idle() -> bool:
+    """Start the first queued ticket if no AI agent is working. True if one started.
+
+    Does nothing while the slot is taken (an AI run is active), while the
+    process is shutting down, or when the queue is empty. Called after every
+    enqueue and — crucially — at the very end of every pipeline run
+    (``_run_pipeline``'s finally, so completion, error and stop all reach it),
+    which is what keeps the queue moving without user action.
+
+    Skips entries that can no longer run (ticket deleted, start refused) and
+    tries the next one instead — a dead entry must not stall everyone behind it.
+    """
+    global _ai_current
+    if _ai_shutting_down:
+        # Cancelling the active run during shutdown lands here via its finally.
+        # Dispatching now would hand a ticket to a process that is already
+        # closing: it gets moved to Working, marked running and dies seconds
+        # later, looking "assigned but never worked on" until someone notices.
+        return False
+    if _ai_current is not None:      # an AI agent is still working on a ticket
+        return False
+    while _ai_queue:
+        ticket_id, owner = _ai_queue.pop(0)
+        if not _ticket_still_there(ticket_id, owner):
+            logger.info("ticket_pipeline: queued ticket %s no longer exists — skipping",
+                        ticket_id[:8])
+            continue
+        _ai_current = ticket_id
+        logger.info("ticket_pipeline: Starting AI for ticket %s", ticket_id[:8])
+        try:
+            started = await enroll_and_start(ticket_id, owner)
+        except Exception:
+            logger.exception("ticket_pipeline: could not start queued ticket %s", ticket_id[:8])
+            started = False
+        if started:
+            return True
+        # Nothing is running for it, so nothing will ever release the slot —
+        # free it here and give the rest of the queue its turn.
+        _release_ai_slot(ticket_id)
+    return False
+
+
+def _ticket_still_there(ticket_id: str, owner: Optional[str]) -> bool:
+    """True if the queued ticket still exists (and belongs to ``owner``)."""
+    from core.database import SessionLocal
+    db = SessionLocal()
+    try:
+        return _load_ticket(db, ticket_id, owner) is not None
+    except Exception:
+        return True          # DB hiccup: let the normal run path report it
+    finally:
+        db.close()
+
+
+async def enqueue_ticket_for_ai(ticket_id: str, owner: Optional[str]) -> bool:
+    """"Assign to AI" entry point: queue the ticket, start it when the AI is idle.
+
+    Idle AI -> the run starts right away (as before). Busy AI -> the ticket waits
+    in FIFO order and is started automatically once the active run has finished
+    completely. Idempotent: re-assigning a ticket that is running or already
+    waiting neither duplicates the queue entry nor starts it twice.
+
+    Returns False only if the run was attempted and refused by the pipeline cap
+    (caller maps to HTTP 429).
+    """
+    if ticket_id == _ai_current or any(tid == ticket_id for tid, _ in _ai_queue):
+        logger.info("ticket_pipeline: ticket %s is already running or queued for AI — ignoring",
+                    ticket_id[:8])
+        return True
+    _ai_queue.append((ticket_id, owner))
+    if _ai_current is not None or _ai_shutting_down:
+        # It really waits -> record that on the ticket, so a restart finds it.
+        _mark_waiting(ticket_id, owner)
+        logger.info("Ticket %s queued for AI (position %d)", ticket_id[:8], len(_ai_queue))
+        return True
+    return await start_next_if_idle()
+
+
+def shutdown_ai_queue() -> None:
+    """Stop dispatching — the process is going down. Called from the app shutdown.
+
+    Waiting tickets keep their persisted marker and the ticket that was running
+    keeps its ``running`` state, so ``restore_ai_queue()`` picks the board up
+    again on the next start.
+    """
+    global _ai_shutting_down
+    _ai_shutting_down = True
+
+
+def _pipeline_states() -> List[Tuple[str, Optional[str], Dict]]:
+    """(ticket_id, owner, pipeline_state) for every ticket that has one."""
+    from core.database import SessionLocal, Ticket
+    out: List[Tuple[str, Optional[str], Dict]] = []
+    db = SessionLocal()
+    try:
+        for t in db.query(Ticket).filter(Ticket.pipeline_state.isnot(None)).all():
+            try:
+                state = json.loads(t.pipeline_state) or {}
+            except (json.JSONDecodeError, TypeError):
+                continue
+            if isinstance(state, dict):
+                out.append((t.id, t.owner, state))
+    except Exception:
+        logger.exception("ticket_pipeline: could not read the persisted pipeline states")
+    finally:
+        db.close()
+    return out
+
+
+def _as_float(value, default: float = 0.0) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+async def restore_ai_queue() -> Dict[str, int]:
+    """Rebuild the "Assign to AI" queue after a restart. Call once at startup.
+
+    A restart kills every run and empties the in-memory FIFO, but the board
+    still shows what was going on — that mismatch is what used to strand
+    tickets: the one being worked on kept a ``running`` state plus a live
+    progress block (so its card looked busy forever), and everyone waiting
+    behind it was simply forgotten. Here both are put right:
+
+    * interrupted run (persisted ``running``/``queued``) -> live block cleared
+      and re-queued at the FRONT, continuing at the stage it died in, with a
+      comment saying so. Only ``MAX_RESTART_RESUMES`` times: after that it is
+      parked in ``error`` so a crash loop can't bill tokens forever.
+    * everyone who was waiting -> back into the FIFO in their original order
+      (``ai_queued_at``).
+
+    Then the first ticket is dispatched, unless the agents are unconfigured (the
+    queue just stays put; the next assignment dispatches it).
+
+    Returns a small ``{restored, resumed, abandoned}`` summary for the log/tests.
+    """
+    global _ai_shutting_down
+    _ai_shutting_down = False
+    if _ai_current is not None or _ai_queue or _active:
+        # Never restore over a live board — this is startup-only.
+        return {"restored": 0, "resumed": 0, "abandoned": 0}
+
+    waiting: List[Tuple[float, str, Optional[str]]] = []
+    resumed = abandoned = 0
+    for ticket_id, owner, state in _pipeline_states():
+        status = state.get("status")
+        if status in ("running", "queued"):
+            tries = int(_as_float(state.get("restart_resumes"))) + 1
+            stage = state.get("stage") or "formulator"
+            name = get_stage_config(stage).get("name") or stage.capitalize()
+            if tries > MAX_RESTART_RESUMES:
+                _update_state(ticket_id, owner, status="error", live=None,
+                              ai_queued_at=None, ai_resume=None)
+                _post_comment(
+                    ticket_id, "System",
+                    f"⚠️ The server restarted again while '{name}' was running — after "
+                    f"{MAX_RESTART_RESUMES} automatic retries this ticket is parked instead of "
+                    "picked up again. Re-assign it to the AI once it is clear why the restarts "
+                    "keep happening.")
+                abandoned += 1
+                continue
+            _update_state(ticket_id, owner, status="stopped", live=None,
+                          restart_resumes=tries, ai_resume=True, ai_queued_at=0.0)
+            _post_comment(
+                ticket_id, "System",
+                f"🔄 The server restarted while '{name}' was running — the ticket went back into "
+                "the AI queue and continues from that stage.")
+            waiting.append((0.0, ticket_id, owner))   # 0.0 -> in front of the waiters
+            resumed += 1
+            continue
+        if state.get("ai_queued_at"):
+            waiting.append((_as_float(state.get("ai_queued_at")), ticket_id, owner))
+
+    waiting.sort(key=lambda entry: entry[0])
+    _ai_queue[:] = [(ticket_id, owner) for _, ticket_id, owner in waiting]
+    restored = len(_ai_queue)
+    if not restored:
+        return {"restored": 0, "resumed": 0, "abandoned": abandoned}
+
+    missing = missing_config()
+    if missing:
+        logger.warning("ticket_pipeline: %d ticket(s) restored into the AI queue, but the ticket "
+                       "agents are not usable (%s) — they stay queued", restored, ", ".join(missing))
+        return {"restored": restored, "resumed": resumed, "abandoned": abandoned}
+
+    logger.info("ticket_pipeline: restored %d ticket(s) into the AI queue after a restart "
+                "(%d resumed, %d parked)", restored, resumed, abandoned)
+    await start_next_if_idle()
+    return {"restored": restored, "resumed": resumed, "abandoned": abandoned}
 
 
 async def enroll_and_start(ticket_id: str, owner: Optional[str]) -> bool:
     """Enrol a New ticket into the pipeline and kick off the Formulator in the background.
 
     Returns False if the concurrency cap is hit (caller maps to HTTP 429).
+
+    Not the "Assign to AI" entry point any more — that is
+    ``enqueue_ticket_for_ai``, which serialises runs and calls this one when the
+    AI is idle.
+
+    A ticket flagged ``ai_resume`` (put back by ``restore_ai_queue`` after the
+    process died under it) continues at its persisted stage instead of starting
+    over at the Formulator — restarting a reviewed ticket from scratch would
+    throw away the spec and the coder's rounds.
     """
     if len(_active) >= MAX_ACTIVE_PIPELINES:
         logger.warning("ticket_pipeline: active-pipeline cap (%d) reached; rejecting %s",
                        MAX_ACTIVE_PIPELINES, ticket_id[:8])
         return False
-    _update_state(
-        ticket_id, owner,
-        enrolled=True, stage="formulator",
-        status="queued", coder_retries=0, spec_retries=0, feedback=None,
-    )
+    state = _get_state(ticket_id, owner)
+    resume_stage = state.get("stage") if state.get("ai_resume") else None
+    # Leaving the queue and (re)entering the pipeline: the marker goes with it.
+    updates: Dict[str, Any] = {
+        "enrolled": True, "status": "queued", "ai_queued_at": None, "ai_resume": None,
+    }
+    if resume_stage:
+        updates["stage"] = resume_stage          # keep feedback + retry counters
+    else:
+        updates.update(stage="formulator", coder_retries=0, spec_retries=0, feedback=None)
+    _update_state(ticket_id, owner, **updates)
     _spawn(_run_pipeline(ticket_id, owner))
     return True

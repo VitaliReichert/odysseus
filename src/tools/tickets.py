@@ -168,7 +168,8 @@ async def do_manage_tickets(content: str, owner: Optional[str] = None) -> Dict:
 
     async def _hand_to_ai(t) -> Dict:
         """Enrol a 'New' ticket into the AI pipeline (mirrors POST /api/tickets/{id}/assign-ai)."""
-        from src.ticket_pipeline import enroll_and_start, is_active, missing_config
+        from src.ticket_pipeline import (ai_queue_snapshot, enqueue_ticket_for_ai,
+                                         is_active, missing_config)
         if t.status != "New":
             return {"error": f"A ticket can only be handed to the AI from the 'New' column (this one is in '{t.status}').",
                     "exit_code": 1}
@@ -178,8 +179,20 @@ async def do_manage_tickets(content: str, owner: Optional[str] = None) -> Dict:
         if missing:
             return {"error": "Not all AI agents are configured (Settings → Ticket AI Agents): " + ", ".join(missing),
                     "exit_code": 1}
-        if not await enroll_and_start(t.id, owner):
+        # Queued, not started directly: only one AI run at a time (see
+        # enqueue_ticket_for_ai). Starts immediately when the AI is idle.
+        if not await enqueue_ticket_for_ai(t.id, owner):
             return {"error": "Too many active AI pipelines. Please wait a moment and try again.", "exit_code": 1}
+        _current, _waiting = ai_queue_snapshot()
+        if t.id in _waiting:
+            return {
+                "response": (f"Ticket \"{t.title}\" is queued for the AI pipeline (position "
+                             f"{_waiting.index(t.id) + 1}) — the AI is still working on another ticket "
+                             "and starts this one automatically when it is finished."),
+                "ticket_id": t.id,
+                "open_url": f"/#open=board&ticket={t.id}",
+                "exit_code": 0,
+            }
         return {
             "response": (f"Ticket \"{t.title}\" handed to the AI pipeline (Formulator → Coder → Reviewer). "
                          "It moves across the board automatically; progress appears in the ticket comments."),
@@ -486,9 +499,15 @@ async def do_manage_tickets(content: str, owner: Optional[str] = None) -> Dict:
             t, err = _resolve(args.get("id", ""))
             if err:
                 return err
-            title = t.title
+            title, tid = t.title, t.id
             db.delete(t)
             db.commit()
+            # Also out of the AI queue — a deleted ticket must not be dispatched.
+            try:
+                from src.ticket_pipeline import forget_ticket
+                forget_ticket(tid)
+            except Exception:
+                pass
             return {"response": f"Deleted ticket: \"{title or '(untitled)'}\"", "exit_code": 0}
 
         else:

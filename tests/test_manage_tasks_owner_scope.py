@@ -35,9 +35,19 @@ _ENGINE = create_engine(
 )
 cdb.Base.metadata.create_all(_ENGINE)
 _TS = sessionmaker(bind=_ENGINE, autoflush=False, autocommit=False)
-# do_manage_tasks does `from core.database import SessionLocal` at call time,
-# so patching the module attribute is enough to point it at the temp DB.
-cdb.SessionLocal = _TS
+
+
+@pytest.fixture(autouse=True)
+def _core_database_points_at_the_temp_db(monkeypatch):
+    """do_manage_tasks does `from core.database import SessionLocal` at call
+    time, so patching the module attribute is enough to point it at the temp DB.
+
+    Per test via monkeypatch, NOT at import: the attribute is global, and this
+    module gets imported during collection — assigning it there sent every
+    later module that resolves SessionLocal at call time (the ticket routes and
+    the ticket pipeline do) to this task-shaped database, whatever the run order.
+    """
+    monkeypatch.setattr(cdb, "SessionLocal", _TS)
 
 
 def _seed(task_id, owner):

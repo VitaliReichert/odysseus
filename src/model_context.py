@@ -111,8 +111,22 @@ REQUEST_TIMEOUT = 5
 # Substring matching — use the shortest unique prefix so variants get caught.
 KNOWN_CONTEXT_WINDOWS = {
     # --- Anthropic ---
+    # A model missing here is not merely "unlabelled": the window comes back
+    # unproven, compute_input_token_budget() falls back to its conservative
+    # 6000-token default, and the agent loop soft-trims every prompt to ~3.9K.
+    # That silently mutilated the ticket pipeline's stage prompts (18K each) on
+    # claude-opus-5 for weeks — the reviewer lost its output contract and never
+    # emitted a VERDICT line. Hence the family catch-all at the bottom: an
+    # unreleased Claude gets the family floor instead of a 6K budget.
+    'claude-fable-5': 1000000,
+    'claude-mythos-5': 1000000,
+    'claude-opus-5': 1000000,
+    'claude-opus-4-8': 1000000,
+    'claude-opus-4-7': 1000000,
+    'claude-opus-4-6': 1000000,
+    'claude-sonnet-5': 1000000,
+    'claude-sonnet-4-6': 1000000,
     'claude-sonnet-4-5': 200000,
-    'claude-sonnet-4-6': 200000,
     'claude-sonnet-4': 200000,
     'claude-opus-4': 200000,
     'claude-haiku-4': 200000,
@@ -122,6 +136,12 @@ KNOWN_CONTEXT_WINDOWS = {
     'claude-3-opus': 200000,
     'claude-3-sonnet': 200000,
     'claude-3-haiku': 200000,
+    # Family floor, deliberately last and deliberately the SMALLEST current
+    # Claude window: _lookup_known picks the longest matching key, so every
+    # entry above still wins, and a model nobody has listed yet is budgeted at
+    # a number no released Claude falls below. Overshooting a real window is a
+    # loud error from the endpoint; undershooting is a silently trimmed prompt.
+    'claude-': 200000,
 
     # --- OpenAI ---
     'gpt-5': 400000,

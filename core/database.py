@@ -1991,6 +1991,31 @@ class TicketEvent(TimestampMixin, Base):
     __table_args__ = (Index('ix_ticket_events_ticket_time', 'ticket_id', 'created_at'),)
 
 
+class TicketAttachment(TimestampMixin, Base):
+    """An image attached to a ticket (e.g. a UI-bug screenshot).
+
+    The bytes live on disk under TICKET_ATTACHMENTS_DIR (see
+    src.ticket_attachment_storage, built on the same secure_filename()/
+    UUID-name pattern as the project's generic src.upload_handler); this row
+    is just the ticket-scoped pointer + metadata, mirroring how
+    TicketComment/TicketEvent relate to Ticket. Deleted automatically when
+    the parent ticket is removed.
+    """
+    __tablename__ = "ticket_attachments"
+
+    id            = Column(String, primary_key=True, index=True)
+    ticket_id     = Column(String, ForeignKey("tickets.id", ondelete="CASCADE"), nullable=False, index=True)
+    # Stored file name/id on disk (generated — see secure_filename/_build_upload_id
+    # in src/upload_handler.py). Never the raw client-supplied path.
+    stored_name   = Column(String, nullable=False)
+    original_name = Column(String, nullable=False)
+    mime_type     = Column(String, nullable=False)
+    size_bytes    = Column(Integer, nullable=False)
+    uploaded_by   = Column(String, nullable=True)   # username or "agent"
+
+    __table_args__ = (Index('ix_ticket_attachments_ticket', 'ticket_id', 'created_at'),)
+
+
 class CalendarCal(TimestampMixin, Base):
     """A calendar (e.g. 'Personal', 'TimeTree')."""
     __tablename__ = "calendars"
