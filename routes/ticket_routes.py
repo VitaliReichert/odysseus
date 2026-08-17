@@ -75,7 +75,8 @@ class TicketUpdate(BaseModel):
 
 class GroupCreate(BaseModel):
     name: str
-    folder: Optional[str] = None            # workspace-relative subfolder; defaults to a slug of the name
+    workspace: Optional[str] = None         # absolute workspace root; "" = the configured coder workspace
+    folder: Optional[str] = None            # subfolder of that root; defaults to a slug of the name
     color: Optional[str] = None
     description: Optional[str] = None
     skills: Optional[list] = None           # default skills for every ticket in the group
@@ -83,7 +84,8 @@ class GroupCreate(BaseModel):
 
 class GroupUpdate(BaseModel):
     name: Optional[str] = None              # renaming also renames it on all its tickets
-    folder: Optional[str] = None            # set to "" for "whole workspace"
+    workspace: Optional[str] = None         # set to "" to fall back to the coder workspace
+    folder: Optional[str] = None            # set to "" for "the workspace root itself"
     color: Optional[str] = None
     description: Optional[str] = None
     skills: Optional[list] = None           # default skills; [] clears them
@@ -102,6 +104,10 @@ class ReorderRequest(BaseModel):
 class CommentCreate(BaseModel):
     body: str
     author: Optional[str] = None
+
+
+class ArchiveDoneRequest(BaseModel):
+    group: Optional[str] = None   # None = all groups, "" = ungrouped only, name = that group
 
 
 # ---------------------------------------------------------------------------
@@ -135,6 +141,23 @@ def safe_group_folder(folder: Optional[str]) -> Optional[str]:
     if any(":" in p for p in parts):
         return None
     return "/".join(parts)
+
+
+def safe_group_workspace(workspace: Optional[str]) -> Optional[str]:
+    """Normalize a group's own workspace ROOT; None if it can't be used.
+
+    Unlike :func:`safe_group_folder` (relative, joined under the coder
+    workspace) this is an absolute directory the group owns outright, so two
+    groups can point at two unrelated checkouts. It must be an existing, real,
+    non-sensitive directory — the same bar :func:`src.tool_execution.vet_workspace`
+    applies before an agent is ever bound to it. Empty string is valid and
+    means "use the configured coder workspace".
+    """
+    raw = (workspace or "").strip()
+    if not raw:
+        return ""
+    from src.tool_execution import vet_workspace
+    return vet_workspace(raw)
 
 
 # Dependency/build dirs that are never sensible project folders; hidden dirs
@@ -191,11 +214,12 @@ def _get_group(db, owner: Optional[str], name: str) -> Optional[TicketGroup]:
 
 def _ensure_group(db, owner: Optional[str], name: str,
                   folder: Optional[str] = None, color: Optional[str] = None,
-                  description: Optional[str] = None) -> Optional[TicketGroup]:
+                  description: Optional[str] = None,
+                  workspace: Optional[str] = None) -> Optional[TicketGroup]:
     """Get the group by name or create it (folder defaults to a slug of the name).
 
-    Returns None only for an unusable name/folder. Does NOT commit — callers
-    batch it with their ticket writes.
+    Returns None only for an unusable name/folder/workspace. Does NOT commit —
+    callers batch it with their ticket writes.
     """
     name = (name or "").strip()
     if not name:
@@ -206,9 +230,13 @@ def _ensure_group(db, owner: Optional[str], name: str,
     safe = safe_group_folder(folder if folder is not None else slugify_folder(name))
     if safe is None:
         return None
+    safe_ws = safe_group_workspace(workspace)
+    if safe_ws is None:
+        return None
     count = db.query(func.count(TicketGroup.id)).scalar() or 0
     g = TicketGroup(
         id=str(uuid.uuid4()), owner=owner, name=name[:100], folder=safe,
+        workspace=safe_ws or None,
         color=color or _GROUP_COLORS[count % len(_GROUP_COLORS)],
         description=description,
     )
@@ -226,6 +254,7 @@ def _group_to_dict(g: TicketGroup, ticket_count: Optional[int] = None) -> Dict[s
     d = {
         "id": g.id,
         "name": g.name,
+        "workspace": getattr(g, "workspace", None) or "",
         "folder": g.folder or "",
         "color": g.color,
         "description": g.description,
@@ -308,6 +337,7 @@ def _ticket_to_dict(t: Ticket, comment_count: Optional[int] = None) -> Dict[str,
         "parent_id": getattr(t, "parent_id", None),
         "agent_session_id": getattr(t, "agent_session_id", None),
         "pipeline_state": pipeline_state,
+        "archived": bool(getattr(t, "archived", False)),
         # Timestamps are stored as naive UTC (utcnow_naive) — append "Z" so the
         # browser parses them as UTC, matching task/document/assistant routes.
         "created_at": t.created_at.isoformat() + "Z" if t.created_at else None,
@@ -415,7 +445,8 @@ def setup_ticket_routes(task_scheduler=None, upload_handler=None):
         return t
 
     @router.get("")
-    def list_tickets(request: Request, status: Optional[str] = None, group: Optional[str] = None):
+    def list_tickets(request: Request, status: Optional[str] = None, group: Optional[str] = None,
+                     archived: bool = False):
         user = _owner(request)
         db = SessionLocal()
         try:
@@ -430,7 +461,17 @@ def setup_ticket_routes(task_scheduler=None, upload_handler=None):
                     q = q.filter((Ticket.group_name.is_(None)) | (Ticket.group_name == ""))
                 else:
                     q = q.filter(func.lower(Ticket.group_name) == group.lower())
-            tickets = q.order_by(Ticket.position.asc(), Ticket.updated_at.desc()).all()
+            if archived:
+                # Archive view: most recently archived first (position is meaningless here).
+                q = q.filter(Ticket.archived == True)  # noqa: E712
+                tickets = q.order_by(Ticket.updated_at.desc()).all()
+            else:
+                q = q.filter((Ticket.archived.is_(None)) | (Ticket.archived == False))  # noqa: E712
+                tickets = q.order_by(Ticket.position.asc(), Ticket.updated_at.desc()).all()
+            acq = db.query(func.count(Ticket.id)).filter(Ticket.archived == True)  # noqa: E712
+            if user is not None:
+                acq = acq.filter(Ticket.owner == user)
+            archived_count = acq.scalar() or 0
             # One grouped query for comment counts (avoids N+1).
             counts = dict(
                 db.query(TicketComment.ticket_id, func.count(TicketComment.id))
@@ -445,6 +486,7 @@ def setup_ticket_routes(task_scheduler=None, upload_handler=None):
                 "tickets": [_ticket_to_dict(t, comment_count=counts.get(t.id, 0)) for t in tickets],
                 "statuses": TICKET_STATUSES,
                 "groups": [_group_to_dict(g) for g in groups],
+                "archived_count": int(archived_count),
             }
         finally:
             db.close()
@@ -521,24 +563,43 @@ def setup_ticket_routes(task_scheduler=None, upload_handler=None):
             db.close()
 
     @router.get("/groups/workspace")
-    def group_workspace_info(request: Request):
-        """Coder-workspace info for the "New group" dialog + settings hints.
+    def group_workspace_info(request: Request, workspace: Optional[str] = None):
+        """Workspace info for the group dialogs + settings hints.
 
-        Resolves the workspace the same way the pipeline does (the Settings →
-        Ticket AI Agents value wins, else the ODYSSEUS_TICKET_WORKSPACE env
-        default that docker-compose bind-mounts) and lists its existing
-        subfolders so they can be suggested as group folders.
+        Resolves the default workspace the same way the pipeline does (the
+        Settings → Ticket AI Agents value wins, else the
+        ODYSSEUS_TICKET_WORKSPACE env default that docker-compose bind-mounts)
+        and lists its existing subfolders so they can be suggested as group
+        folders.
+
+        Pass ``?workspace=/some/root`` to inspect a group's own workspace root
+        instead: the response then reports whether that root is usable
+        (``valid``) and lists ITS subfolders, so the dialog can validate the
+        path and offer folders without the user guessing.
         """
         _owner(request)
         from src.ticket_pipeline import get_stage_config
         settings_ws = (get_stage_config("coder").get("workspace") or "").strip()
         env_ws = (os.environ.get("ODYSSEUS_TICKET_WORKSPACE") or "").strip()
-        workspace = settings_ws or env_ws
+        default_ws = settings_ws or env_ws
+        requested = (workspace or "").strip()
+        if requested:
+            resolved = safe_group_workspace(requested)
+            return {
+                "workspace": resolved or requested,
+                "source": "group",
+                "default_workspace": default_ws,
+                "env_workspace": env_ws,
+                "valid": resolved is not None and resolved != "",
+                "folders": list_workspace_folders(resolved or ""),
+            }
         return {
-            "workspace": workspace,
+            "workspace": default_ws,
             "source": "settings" if settings_ws else ("env" if env_ws else None),
+            "default_workspace": default_ws,
             "env_workspace": env_ws,
-            "folders": list_workspace_folders(workspace),
+            "valid": bool(default_ws),
+            "folders": list_workspace_folders(default_ws),
         }
 
     @router.get("/ai-activity")
@@ -572,8 +633,11 @@ def setup_ticket_routes(task_scheduler=None, upload_handler=None):
                 raise HTTPException(409, f"A group named '{name}' already exists")
             if body.folder is not None and safe_group_folder(body.folder) is None:
                 raise HTTPException(400, "Invalid folder: it must be a relative path inside the workspace")
+            if body.workspace is not None and safe_group_workspace(body.workspace) is None:
+                raise HTTPException(400, "Invalid workspace: it must be an existing, non-sensitive directory")
             g = _ensure_group(db, user, name, folder=body.folder,
-                              color=body.color, description=body.description)
+                              color=body.color, description=body.description,
+                              workspace=body.workspace)
             if not g:
                 raise HTTPException(400, "Invalid group name")
             if body.skills:
@@ -612,6 +676,11 @@ def setup_ticket_routes(task_scheduler=None, upload_handler=None):
                     for t in tq.all():
                         t.group_name = new_name
                     g.name = new_name[:100]
+            if body.workspace is not None:
+                safe_ws = safe_group_workspace(body.workspace)
+                if safe_ws is None:
+                    raise HTTPException(400, "Invalid workspace: it must be an existing, non-sensitive directory")
+                g.workspace = safe_ws or None
             if body.folder is not None:
                 safe = safe_group_folder(body.folder)
                 if safe is None:
@@ -645,6 +714,71 @@ def setup_ticket_routes(task_scheduler=None, upload_handler=None):
             db.delete(g)
             db.commit()
             return {"ok": True}
+        finally:
+            db.close()
+
+    # Registered BEFORE the /{ticket_id} routes, otherwise "archive-done" is
+    # swallowed as a ticket id.
+    @router.post("/archive-done")
+    def archive_done(request: Request, body: ArchiveDoneRequest = ArchiveDoneRequest()):
+        """Move every Done ticket (optionally of one group) into the archive."""
+        user = _owner(request)
+        db = SessionLocal()
+        try:
+            q = db.query(Ticket).filter(Ticket.status == "Done")
+            if user is not None:
+                q = q.filter(Ticket.owner == user)
+            q = q.filter((Ticket.archived.is_(None)) | (Ticket.archived == False))  # noqa: E712
+            group = body.group if body else None
+            if group is not None:
+                if group == "":
+                    q = q.filter((Ticket.group_name.is_(None)) | (Ticket.group_name == ""))
+                else:
+                    q = q.filter(func.lower(Ticket.group_name) == group.lower())
+            rows = q.all()
+            for t in rows:
+                t.archived = True
+                _log_event(db, t.id, "archived", user, field="status", from_value=t.status)
+            db.commit()
+            return {"ok": True, "archived": len(rows)}
+        finally:
+            db.close()
+
+    @router.post("/{ticket_id}/archive")
+    def archive_ticket(request: Request, ticket_id: str):
+        """Hide a ticket from the board without deleting anything."""
+        user = _owner(request)
+        db = SessionLocal()
+        try:
+            t = _get_owned(db, ticket_id, user)
+            if getattr(t, "archived", False):
+                return {"ok": True, "archived": True}
+            t.archived = True
+            _log_event(db, t.id, "archived", user, field="status", from_value=t.status)
+            # Close the gap the ticket leaves behind in its column.
+            _renumber_column(db, user, t.status, exclude_id=t.id)
+            db.commit()
+            db.refresh(t)
+            return _ticket_to_dict(t)
+        finally:
+            db.close()
+
+    @router.post("/{ticket_id}/unarchive")
+    def unarchive_ticket(request: Request, ticket_id: str):
+        """Put an archived ticket back at the end of its stored column."""
+        user = _owner(request)
+        db = SessionLocal()
+        try:
+            t = _get_owned(db, ticket_id, user)
+            if t.status not in TICKET_STATUSES:
+                t.status = "New"
+            t.archived = False
+            siblings = _renumber_column(db, user, t.status, exclude_id=t.id)
+            t.position = len(siblings)
+            _log_event(db, t.id, "unarchived", user, field="status", to_value=t.status)
+            db.commit()
+            db.refresh(t)
+            return _ticket_to_dict(t)
         finally:
             db.close()
 
@@ -812,6 +946,8 @@ def setup_ticket_routes(task_scheduler=None, upload_handler=None):
         db = SessionLocal()
         try:
             t = _get_owned(db, ticket_id, user)
+            if getattr(t, "archived", False):
+                raise HTTPException(400, "This ticket is archived — restore it from the archive first.")
             if t.status != "New":
                 raise HTTPException(400, "A ticket can only be handed to the AI from the 'New' column.")
         finally:

@@ -1196,6 +1196,30 @@ def _migrate_add_ticket_skills_column():
             pass
 
 
+def _migrate_add_ticket_archived_column():
+    """Add archived column to tickets if it doesn't exist (board archive)."""
+    import sqlite3
+    db_path = DATABASE_URL.replace("sqlite:///", "")
+    if not os.path.exists(db_path):
+        return
+    conn = None
+    try:
+        conn = sqlite3.connect(db_path)
+        cursor = conn.execute("PRAGMA table_info(tickets)")
+        columns = [row[1] for row in cursor.fetchall()]
+        if columns and "archived" not in columns:
+            conn.execute("ALTER TABLE tickets ADD COLUMN archived BOOLEAN DEFAULT 0")
+            conn.commit()
+            logging.getLogger(__name__).info("Migrated: added 'archived' column to tickets")
+    except Exception as e:
+        logging.getLogger(__name__).warning(f"ticket archived migration failed: {e}")
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 def _migrate_add_group_skills_column():
     """Add skills column to ticket_groups if it doesn't exist (group default skills)."""
     import sqlite3
@@ -1213,6 +1237,30 @@ def _migrate_add_group_skills_column():
             logging.getLogger(__name__).info("Migrated: added 'skills' column to ticket_groups")
     except Exception as e:
         logging.getLogger(__name__).warning(f"group skills migration failed: {e}")
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _migrate_add_group_workspace_column():
+    """Add workspace column to ticket_groups (per-group workspace root)."""
+    import sqlite3
+    db_path = DATABASE_URL.replace("sqlite:///", "")
+    if not os.path.exists(db_path):
+        return
+    conn = None
+    try:
+        conn = sqlite3.connect(db_path)
+        cursor = conn.execute("PRAGMA table_info(ticket_groups)")
+        columns = [row[1] for row in cursor.fetchall()]
+        if columns and "workspace" not in columns:
+            conn.execute("ALTER TABLE ticket_groups ADD COLUMN workspace TEXT")
+            conn.commit()
+            logging.getLogger(__name__).info("Migrated: added 'workspace' column to ticket_groups")
+    except Exception as e:
+        logging.getLogger(__name__).warning(f"group workspace migration failed: {e}")
     finally:
         try:
             conn.close()
@@ -1941,6 +1989,7 @@ class Ticket(TimestampMixin, Base):
     # Soft references like labels — a deleted skill is silently skipped. The AI
     # pipeline injects the SKILL.md content into the coder/reviewer context.
     skills      = Column(Text, nullable=True)
+    archived    = Column(Boolean, default=False, index=True)  # archived tickets are hidden from the board columns
 
 
 class TicketGroup(TimestampMixin, Base):
@@ -1955,7 +2004,11 @@ class TicketGroup(TimestampMixin, Base):
     id          = Column(String, primary_key=True, index=True)
     owner       = Column(String, nullable=True, index=True)   # username, mirrors Ticket.owner
     name        = Column(String, nullable=False)              # display name, unique per owner (route layer)
-    folder      = Column(String, nullable=True)               # workspace-relative subfolder ("" = whole workspace)
+    # Absolute workspace ROOT for this group ("" / NULL = the configured coder
+    # workspace). Lets two groups live in completely separate checkouts instead
+    # of only in two subfolders of one shared workspace.
+    workspace   = Column(String, nullable=True)
+    folder      = Column(String, nullable=True)               # subfolder of the group's root ("" = the root itself)
     color       = Column(String, nullable=True)               # chip color in the board UI
     description = Column(Text, nullable=True)
     # JSON string list of DEFAULT skill names for every ticket in this group —
@@ -2262,8 +2315,10 @@ def init_db():
     _migrate_add_ticket_parent_id_column()
     _migrate_add_ticket_skills_column()
     _migrate_add_group_skills_column()
+    _migrate_add_group_workspace_column()
     _migrate_add_ticket_group_column()
     _migrate_add_ticket_comment_meta_column()
+    _migrate_add_ticket_archived_column()
 
 
 def _migrate_backfill_task_folders():

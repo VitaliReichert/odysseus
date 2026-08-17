@@ -11,6 +11,18 @@ DEFAULT_PYTHON_TIMEOUT = 60 * 60
 PROGRESS_INTERVAL_S = 2.0
 PROGRESS_TAIL_LINES = 12
 
+
+def _spawn_cwd(ctx: dict) -> str:
+    """Working directory for a spawned tool process.
+
+    The dispatcher resolves the turn's workspace once and passes it down as
+    ``ctx["cwd"]``, so a session's every per-command spawn lands in the same
+    directory as the first one. ``agent_cwd()`` is only the fallback for
+    callers that build a ctx by hand (older call sites, tests).
+    """
+    from src.tool_execution import agent_cwd
+    return ctx.get("cwd") or agent_cwd()
+
 async def _run_subprocess_streaming(
     proc: asyncio.subprocess.Process,
     *,
@@ -102,7 +114,7 @@ async def _run_subprocess_streaming(
 
 class BashTool:
     async def execute(self, content: str, ctx: dict) -> dict:
-        from src.tool_execution import agent_cwd, _truncate
+        from src.tool_execution import _truncate
         progress_cb = ctx.get("progress_cb")
         _subproc_env = ctx.get("subproc_env")
         proc = await asyncio.create_subprocess_shell(
@@ -110,7 +122,7 @@ class BashTool:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=_subproc_env,
-            cwd=agent_cwd(),
+            cwd=_spawn_cwd(ctx),
         )
         stdout, stderr, rc, timed_out = await _run_subprocess_streaming(
             proc,
@@ -128,7 +140,7 @@ class BashTool:
 
 class PythonTool:
     async def execute(self, content: str, ctx: dict) -> dict:
-        from src.tool_execution import agent_cwd, _truncate
+        from src.tool_execution import _truncate
         progress_cb = ctx.get("progress_cb")
         _subproc_env = ctx.get("subproc_env")
         proc = await asyncio.create_subprocess_exec(
@@ -136,7 +148,7 @@ class PythonTool:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=_subproc_env,
-            cwd=agent_cwd(),
+            cwd=_spawn_cwd(ctx),
         )
         stdout, stderr, rc, timed_out = await _run_subprocess_streaming(
             proc,

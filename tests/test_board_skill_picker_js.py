@@ -34,7 +34,11 @@ def _slice(start: str, end: str) -> str:
 # The shared picker component, and the two dialogs that mount it.
 _PICKER = _slice("function _mountSkillPicker(", "async function _refreshSkillViews(")
 _TICKET_WIRING = _slice("// Skills: the shared picker", "#bd-delete")
-_GROUP_DIALOG = _slice("function _openGroupSkillsDialog(", "function _fmtTok(")
+# Ends at _openGroupManager, not at _fmtTok: the manager was added between the
+# two, so the old end-marker quietly swallowed it and these assertions would
+# have passed on manager code that never touched the skills dialog.
+_GROUP_DIALOG = _slice("function _openGroupSkillsDialog(", "function _openGroupManager(")
+_GROUP_MANAGER = _slice("function _openGroupManager(", "function _fmtTok(")
 _SIGNATURE = _slice("function _detailSignature(", "function _pipelineState(")
 
 
@@ -204,12 +208,27 @@ def test_groups_button_opens_the_menu():
     assert 'id="board-groups-btn"' in _SRC
     assert "_toggleGroupsMenu(groupsBtn)" in _SRC
     menu = _slice("function _toggleGroupsMenu(", "// The group's default skills")
-    # Every group is listed, and picking one opens its skills popup.
+    # Every group is listed, and picking one opens that group's editor. The menu
+    # used to open the skills popup directly; once groups gained a workspace,
+    # folder and colour, skills stopped being the only thing to edit and the row
+    # started opening the full manager instead.
     assert "_groups.map(" in menu
-    assert "_openGroupSkillsDialog(g.id)" in menu
+    assert "_openGroupManager(g.id)" in menu
     # Outside-click + Escape come from the shared helper rather than a
     # hand-rolled pair of listeners.
     assert "bindMenuDismiss(menu" in menu
+
+
+def test_group_skills_stay_reachable_from_the_manager():
+    """Skills editing moved one level deeper — it must not have been orphaned.
+
+    The picker is still mounted by _openGroupSkillsDialog, but nothing on the
+    board opens that dialog any more except the manager's skills button. Lose
+    that one call and the whole group-skills picker becomes dead code no user
+    can reach, with every other assertion in this file still passing.
+    """
+    assert "_openGroupSkillsDialog(g.id)" in _GROUP_MANAGER
+    assert 'id="gm-skills"' in _GROUP_MANAGER or "#gm-skills" in _GROUP_MANAGER
 
 
 def test_group_dialog_uses_the_same_picker_and_saves_immediately():

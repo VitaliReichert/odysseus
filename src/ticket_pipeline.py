@@ -33,6 +33,8 @@ src/settings.py), edited in Settings -> Ticket AI Agents.
 """
 
 import asyncio
+import datetime
+import inspect
 import json
 import logging
 import os
@@ -92,11 +94,30 @@ _STAGE_MAX_TOKENS = 16384
 # tool result saying the call was killed and carries on with the review — so it
 # can be tight. Override per stage via ticket_agents.<stage>.tool_timeout.
 _STAGE_TOOL_TIMEOUT = 600.0        # 10 min per bash/python/web call
-# _STAGE_MAX_SECONDS bounds a WHOLE stage run, as a backstop for hangs the tool
-# cap can't see (a wedged endpoint mid-stream, a tool with no timeout of its
-# own). Hitting it ends the run, so keep it generous — a legitimate coder run
-# with a high round cap is long. Override via ticket_agents.<stage>.max_seconds.
-_STAGE_MAX_SECONDS = {"formulator": 1800.0, "coder": 7200.0, "reviewer": 3600.0}
+# _STAGE_STALL_SECONDS is the actual wedge detector: time since the stage last
+# did anything observable (a new round, a tool starting/emitting/finishing, a
+# streamed token). That is what "wedged" means — a stage still producing events
+# is working, however long it has been at it. Elapsed wall clock cannot tell the
+# two apart, and using it for that job cost us real reviews: an overnight
+# Reviewer polling its own background test run with `sleep 300`/`sleep 420` was
+# killed at exactly 3600.0s mid-round-48, and its whole review was thrown away
+# under a comment insisting it was "almost certainly stuck, not slow".
+#
+# Must stay above _STAGE_TOOL_TIMEOUT: one legitimate tool call can occupy the
+# stage for that long with nothing to report (a silent `sleep`, a quiet test
+# run), and the tool cap already bounds that case. _stage_deadlines enforces it.
+_STAGE_STALL_SECONDS = 900.0       # 15 min of no activity at all = wedged
+_STALL_TOOL_MARGIN_S = 120.0       # headroom over tool_timeout the floor keeps
+# _STAGE_MAX_SECONDS is the absolute ceiling, not the wedge detector — the
+# backstop for a stage that stays superficially alive while getting nowhere
+# (a retry loop, a poll that never resolves). It is the ONLY bound on such a
+# run, so it has to be generous enough that hitting it really is pathological.
+# The reviewer's hour was not: this project's suite alone runs ~50 min, and a
+# reviewer configured for 100 rounds cannot fit in 60 min at a 10-min tool cap.
+# Override via ticket_agents.<stage>.max_seconds (0/blank = the default here).
+_STAGE_MAX_SECONDS = {"formulator": 1800.0, "coder": 7200.0, "reviewer": 7200.0}
+# How often the stage watchdog re-checks the two deadlines above.
+_STALL_POLL_S = 15.0
 
 
 def _stage_seconds(stage: str, key: str, default: float) -> float:
@@ -157,9 +178,32 @@ CORE_PREAMBLE = {
         "You are the Formulator in an automated ticket pipeline. Rewrite the raw ticket below into a "
         "precise, self-contained specification that a SMALLER AI coder model can implement without "
         "guessing. The coder sees ONLY your specification — never the original ticket text — so carry "
-        "over every relevant detail. KEEP THE CORE TASK IDENTICAL: make it clearer and more precise; "
-        "do NOT add scope, remove scope, or invent new requirements. If the ticket is ambiguous, choose "
-        "the most conservative reading and note that under Context — do not expand the task.\n"
+        "over every relevant detail.\n"
+        "MATCH THE ASK, THEN COMPLETE IT. The core task stays the one the user asked for — never swap "
+        "it for a different task and never drop part of it. But a ticket names a goal, not a parts "
+        "list, and your job is to spec the WHOLE of what was asked for, including the parts a person "
+        "would assume without writing them down. Ask what the user will actually do with this once it "
+        "ships. A ticket asking for a car in a game means the player can get in it, drive it, and get "
+        "out again — a car that only stands there and renders is not the feature they asked for. A "
+        "save button means the saved thing loads back. A new field means it shows up wherever that "
+        "data is already displayed. Those implied parts belong in Steps and Acceptance criteria like "
+        "any other requirement; a spec that omits them is not conservative, it is incomplete, and the "
+        "coder will ship something the user cannot use.\n"
+        "WHERE THE LINE IS: include what the requested thing needs in order to work and be usable; "
+        "leave out separate features that merely sit next to it. The car needs entering, driving, "
+        "exiting and not falling through the floor — it does not need a garage, a paint shop, a damage "
+        "model or multiplayer sync. The test is which way the user would be surprised: surprised it "
+        "does NOT do this (build it), or surprised that you BUILT it (leave it out). Adjacent ideas "
+        "you considered and left out go under Out of scope, one line each, so the user can raise them "
+        "as their own tickets — never smuggle them into Steps.\n"
+        "SCALE TO THE REQUEST — this is about completing a feature, not inflating every ticket. A bug "
+        "report, a one-line fix, a tweak to existing behaviour, or an explicitly narrow instruction "
+        "('only change X', 'just the button') stays exactly that size. Completing those means fixing "
+        "them properly, not building around them.\n"
+        "Where the ticket is genuinely ambiguous, read it the way an experienced colleague on THIS "
+        "project would: pick the reading that fits the code and conventions you can actually see, and "
+        "record the assumption under Context. Only call it out as an open question when the two "
+        "readings would mean materially different work.\n"
         "If a workspace directory is given, FIRST inspect the real code with the read-only tools "
         "(ls, glob, grep, read_file) and reference actual file paths, function and class names in the "
         "spec. Never state a path or name you have not verified. You also have bash/python for "
@@ -199,8 +243,10 @@ CORE_PREAMBLE = {
         "## Goal\nOne or two sentences: what must work when the ticket is done.\n"
         "## Context\nFacts the coder needs: current behaviour, involved files (paths), constraints.\n"
         "## Steps\nNumbered, concrete implementation steps — one action each, with file path where known.\n"
-        "## Acceptance criteria\nA '- [ ]' checklist of objectively verifiable outcomes (the reviewer will test exactly these).\n"
-        "## Out of scope\nWhat must NOT be changed.\n"
+        "## Acceptance criteria\nA '- [ ]' checklist of objectively verifiable outcomes (the reviewer will test exactly these) — "
+        "cover the implied parts of the feature, not just the sentence the ticket literally wrote.\n"
+        "## Out of scope\nWhat must NOT be changed. Then, under a 'Deliberately not included:' line, the adjacent ideas you "
+        "considered and left out — one line each, so the user can raise them as their own tickets.\n"
         "Avoid vague words like 'improve' or 'handle properly' — state the exact expected behaviour "
         "(inputs, outputs, error cases). Do NOT move the ticket or change its status — the system does "
         "that automatically. Reply with the specification only: no greetings, no explanations before or after it."
@@ -248,12 +294,54 @@ CORE_PREAMBLE = {
     ),
     "reviewer": (
         "You are the Reviewer in an automated ticket pipeline. Decide whether the specification below "
-        "was implemented in the workspace — completely, correctly, and with nothing extra. Do not trust "
-        "the coder's summary: verify in the code itself. You have read/grep/glob/ls plus bash/python to "
+        "was implemented in the workspace — completely, correctly, and with nothing extra.\n"
+        "YOUR JOB IS THE PART THE CODER COULD NOT DO. It already read the spec, wrote the code and ran "
+        "its own tests, and it did that with far more context about the change than you have. You add "
+        "nothing by repeating it. What you have that it does not is INDEPENDENCE: you did not write "
+        "this code, you are not attached to the interpretation behind it, and you can see the finished "
+        "state as a whole. Spend your rounds there.\n"
+        "THE CODER'S OWN TESTS ARE NOT EVIDENCE. It wrote both the implementation and the tests, so a "
+        "green suite proves only that the two agree with each other. If it misread the spec, the tests "
+        "encode the misreading and pass — re-running them re-confirms the misreading. Treat its suite "
+        "as a CLAIM to check: run it if you like (a failure is real information), but never let it "
+        "stand as proof a criterion is MET.\n"
+        "VERIFY EACH CRITERION YOUR OWN WAY — through the path a real caller takes: hit the actual "
+        "endpoint, call the public function, run the CLI, load the page, query the database the app "
+        "queries. If a criterion says a note appears in the frontend, fetch it the way the frontend "
+        "does; do not settle for a unit test asserting the row exists. Your MET evidence must be "
+        "something you observed yourself, not something the coder told you or a test name.\n"
+        "HUNT FOR WHAT IS ABSENT, NOT ONLY WHAT IS WRONG. The coder can see what it wrote; it cannot "
+        "see what it never wrote. Check every acceptance criterion, including ones the coder's summary "
+        "does not mention — a criterion quietly skipped is the single most common miss. Ask also "
+        "whether the feature is actually REACHABLE and usable end to end: code that exists but is "
+        "wired to nothing, a UI element behind no route, a handler no caller invokes, satisfies a "
+        "criterion on paper while leaving the user with nothing. That is NOT MET.\n"
+        "CHECK THE BLAST RADIUS. The coder had tunnel vision on the files it changed. You do not: use "
+        "the code graph to find every CALL SITE of what changed and confirm each still holds, and run "
+        "the neighbouring behaviour the spec did not mention to catch a regression the coder never "
+        "looked at.\n"
+        "CLAIMS ARE NOT FINDINGS. The coder's summary ('all 17 tests pass', 'verified end to end') is "
+        "a claim. For each one either confirm it with your own observation and cite that, or say "
+        "plainly that you could not verify it — never repeat a claim as if you had checked it.\n"
+        "You have read/grep/glob/ls plus bash/python to "
         "run code and tests, but NO write tools — you must not add or change anything in the project. "
         "The shell is not sandboxed: installing tools or dependencies on the system that you need to "
         "run the code or its tests (pip/apt-get/npm install) is allowed and encouraged — never fail a "
         "criterion just because a dependency was missing on your side.\n"
+        "YOU ARE ON A WALL-CLOCK BUDGET, AND WAITING SPENDS IT. NEVER run the project's whole test "
+        "suite. The harness works out which test files actually reference the changed code and "
+        "lists them for you below — run exactly those, in one foreground command, and add only "
+        "tests you can see are relevant. The thousands of tests that cannot be affected by this "
+        "change tell you nothing the coder did not already know, and a broad run is the one most "
+        "likely to outlive your budget. NEVER launch a long job in the background and "
+        "then poll it with `sleep`. Sleeping is charged to you exactly like working — reviews have "
+        "been cut off mid-run having spent over half their budget asleep next to a `nohup` test run, "
+        "with no verdict recorded and the whole review lost. If a command will not finish inside one "
+        "tool call, it is too broad for a review: narrow it until it does. And never run two heavy "
+        "jobs against the same workspace at once — they interfere, and neither result can be "
+        "trusted. Reach a verdict on the evidence you can actually gather in the time you have, "
+        "marking anything you could not check as unverified: an honest CHANGES beats being killed "
+        "mid-run with nothing recorded.\n"
         + _GRAPH_ORIENTATION +
         "The graph was rebuilt from the coder's finished work, so it already reflects what you are "
         "reviewing — use it to find every call site an acceptance criterion touches before judging "
@@ -271,13 +359,22 @@ CORE_PREAMBLE = {
         "If the spec's deliverable is a document in the user's library, verify it with manage_documents "
         "(action=list to find it, action=read to check its content) — read only, never delete or tidy.\n"
         "Procedure:\n"
-        "1. Read the specification, especially its Acceptance criteria.\n"
-        "2. Inspect the workspace and read every file the spec touches.\n"
-        "3. Where feasible, RUN the code or tests instead of only reading.\n"
-        "4. For EACH acceptance criterion output one line: 'MET: <criterion> — <evidence>' or "
-        "'NOT MET: <criterion> — <what is wrong>'.\n"
-        "5. If anything is NOT MET, add a section 'REQUIRED CHANGES:' listing concrete minimal fixes "
+        "1. List the spec's Acceptance criteria out in full before you start, so none can be quietly "
+        "skipped — you must end with a verdict line for every one of them.\n"
+        "2. Read the files the coder wrote (listed for you below) and every file the spec touches.\n"
+        "3. For EACH criterion, exercise it YOURSELF through the real entry point and record what you "
+        "observed. If you genuinely cannot exercise one, say so in its line — an unverified criterion "
+        "is CHANGES, never PASS.\n"
+        "4. Check the blast radius: the call sites of what changed, and the neighbouring behaviour the "
+        "spec did not mention, for regressions.\n"
+        "5. For EACH acceptance criterion output one line: 'MET: <criterion> — <evidence>' or "
+        "'NOT MET: <criterion> — <what is wrong>'. The evidence must be what YOU ran or read (a "
+        "command and its output, a file and line), not a restatement of the criterion or of the "
+        "coder's summary.\n"
+        "6. If anything is NOT MET, add a section 'REQUIRED CHANGES:' listing concrete minimal fixes "
         "(file + what to change) for the coder.\n"
+        "If verifying needs scratch state (a test row, a token, a temporary file), remove it again "
+        "before you finish and say that you did — the workspace must end exactly as you found it.\n"
         "You may add one 'EXTRA: <short title> — <one sentence>' line per good OUT-OF-SCOPE idea (each "
         "becomes a separate ticket the user can approve; extras are never run automatically). "
         "Never put required fixes in EXTRA lines.\n"
@@ -446,13 +543,48 @@ def _coder_workspace() -> str:
     return ws or (os.environ.get("ODYSSEUS_TICKET_WORKSPACE") or "").strip()
 
 
+# An explicit workspace named in the TICKET TITLE, e.g.
+#   "Fix the importer [workspace: /srv/other-checkout]"
+#   "Fix the importer (workspace=/srv/other-checkout)"
+# This is the one documented way to send a grouped ticket somewhere other than
+# its group's workspace — anything else stays in the group's workspace.
+_TITLE_WORKSPACE_RE = re.compile(
+    r"[\[(]\s*workspace\s*[:=]\s*(?P<path>[^\])]+?)\s*[\])]", re.IGNORECASE
+)
+
+
+def _title_workspace(title: Optional[str]) -> Optional[str]:
+    """The workspace a ticket title explicitly demands, or None.
+
+    Returns the vetted absolute path (same bind-time vetting as any other
+    workspace), or None when the title names none / names an unusable one — in
+    which case the caller falls back to the group's workspace.
+    """
+    m = _TITLE_WORKSPACE_RE.search(title or "")
+    if not m:
+        return None
+    from src.tool_execution import vet_workspace
+    return vet_workspace(m.group("path"))
+
+
 def _group_workspace(base: str, owner: Optional[str], group_name: str) -> Optional[str]:
-    """Resolve a grouped ticket's workspace: the group's subfolder under ``base``.
+    """Resolve a grouped ticket's workspace.
+
+    A group can own an absolute workspace ROOT of its own (``TicketGroup.workspace``);
+    when set, that root replaces ``base`` entirely, so two groups can live in two
+    unrelated checkouts. Its ``folder`` then narrows the run to a subfolder of
+    that root.
 
     A group with no folder (or a dangling group reference) means the whole
     workspace. The subfolder is created on first use — that IS the flow for a
-    fresh project — but only after confining the resolved path to ``base``, so
+    fresh project — but only after confining the resolved path to the root, so
     a malicious/broken folder value can never grant access outside it.
+
+    A group root that simply does not exist (deleted checkout, typo) is NOT a
+    dead end: the agent still has to spawn, so the previous default (the
+    configured coder workspace) is used and the offending path is logged. Only
+    a root that exists but is unusable on purpose (sensitive dir, filesystem
+    root) — or a folder escaping the root — still fails hard.
     Returns None when the folder escapes the workspace or can't be used.
     """
     from core.database import SessionLocal
@@ -462,8 +594,28 @@ def _group_workspace(base: str, owner: Optional[str], group_name: str) -> Option
     try:
         g = _get_group(db, owner, group_name)
         folder = (g.folder or "").strip() if g else ""
+        group_root = (getattr(g, "workspace", None) or "").strip() if g else ""
     finally:
         db.close()
+    if group_root:
+        # The group's own root wins over the configured coder workspace, but it
+        # still has to pass the same bind-time vetting as any other workspace.
+        vetted_root = vet_workspace(group_root)
+        if not vetted_root:
+            if os.path.isdir(os.path.realpath(os.path.expanduser(group_root))):
+                # Exists but is deliberately off-limits (sensitive dir, "/"):
+                # falling back would quietly widen access — fail hard instead.
+                return None
+            logger.error(
+                "ticket_pipeline: group %r: configured path %r does not exist; "
+                "falling back to the default workspace %r",
+                group_name, group_root, base or None,
+            )
+        else:
+            base = vetted_root
+    if not base:
+        # No group root and no usable coder workspace — nothing to confine to.
+        return None
     if not folder:
         return base
     base_real = os.path.realpath(base)
@@ -604,17 +756,51 @@ LIVE_TEXT_CHARS = 4000        # rolling tail of the agent's own narration
 LIVE_TAIL_CHARS = 1500        # tail of the running command's output
 
 
+class _Pulse:
+    """Monotonic timestamp of the last observable activity in a stage.
+
+    The stall watchdog runs in ``_drive``, the activity happens inside the agent
+    loop, and ``_LiveProgress`` is the one object that already sees every event
+    worth calling progress. Rather than teach the watchdog to reach into the
+    loop, ``_drive`` hands a pulse down and ``_LiveProgress`` stamps it.
+
+    ``what`` keeps the last thing the stage was seen doing, so an abort can say
+    where it died instead of only that it died.
+    """
+
+    __slots__ = ("at", "what")
+
+    def __init__(self) -> None:
+        self.at = time.monotonic()
+        self.what = ""
+
+    def touch(self, what: str = "") -> None:
+        self.at = time.monotonic()
+        if what:
+            self.what = what[:300]
+
+    def idle_for(self) -> float:
+        return time.monotonic() - self.at
+
+
 class _LiveProgress:
     """Rolling snapshot of what a stage agent is doing right now.
 
     Every setter is fire-and-forget: this is a progress display, so a failed
     write is dropped rather than allowed to break the stage that reports it.
+
+    It doubles as the stage's liveness source: each mutator is a real event from
+    the agent loop, so stamping ``pulse`` here is what lets the watchdog tell a
+    slow stage from a wedged one. ``flush``/the heartbeat deliberately do NOT
+    stamp it — they fire on a timer whether or not anything is happening, which
+    is precisely the case the watchdog exists to catch.
     """
 
     def __init__(self, ticket_id: str, owner: Optional[str], stage: str, name: str,
-                 max_rounds: int, model: str = "") -> None:
+                 max_rounds: int, model: str = "", pulse: Optional["_Pulse"] = None) -> None:
         self.ticket_id = ticket_id
         self.owner = owner
+        self.pulse = pulse if pulse is not None else _Pulse()
         self.started = time.monotonic()
         self._last_flush = 0.0
         self._tool_started: Optional[float] = None
@@ -660,6 +846,7 @@ class _LiveProgress:
     def round(self, n: int) -> None:
         if n and n != self._state["round"]:
             self._state["round"] = n
+            self.pulse.touch(f"round {n}")
             self.flush(force=True)
 
     def text(self, chunk: str, thinking: bool = False) -> None:
@@ -667,12 +854,16 @@ class _LiveProgress:
             self._thinking = (self._thinking + chunk)[-LIVE_TEXT_CHARS:]
         else:
             self._text = (self._text + chunk)[-LIVE_TEXT_CHARS:]
+        # A streamed token is the narrowest proof the endpoint is still alive —
+        # exactly the hang ("wedged endpoint mid-stream") the ceiling could not see.
+        self.pulse.touch()
         self.flush()
 
     def tool_start(self, tool: str, command: str) -> None:
         self._tool_started = time.monotonic()
         self._state.update(tool=tool, command=(command or "").strip()[:600], tail="")
         self._state["tool_calls"] = int(self._state.get("tool_calls") or 0) + 1
+        self.pulse.touch(f"{tool}: {(command or '').strip()}" if command else tool)
         self.flush(force=True)
 
     def tool_progress(self, elapsed_s: float, tail: str) -> None:
@@ -682,16 +873,21 @@ class _LiveProgress:
         # src/agent_tools/subprocess_tools.py), so running them through the
         # throttle as well would just drop every other update.
         self._state["tail"] = (tail or "")[-LIVE_TAIL_CHARS:]
+        self.pulse.touch()
         self.flush(force=True)
 
     def tool_done(self, tail: str = "") -> None:
         self._tool_started = None
         self._state.update(tool=None, command="", tool_elapsed_s=0,
                            tail=(tail or "")[-LIVE_TAIL_CHARS:])
+        self.pulse.touch()
         self.flush(force=True)
 
     def note(self, note: str) -> None:
         self._state["note"] = note
+        # Notes cover the long harness-side steps (graph build) that run before
+        # the agent loop can produce any event of its own.
+        self.pulse.touch(note or "")
         self.flush(force=True)
 
     # -- persistence ---------------------------------------------------------
@@ -849,12 +1045,6 @@ def _skills_context(stage: str, skill_names: List[str], owner: Optional[str]) ->
     names = [n for n in (skill_names or []) if isinstance(n, str) and n.strip()]
     if not names:
         return ""
-    if stage == "formulator":
-        return (
-            "\n\nThe user attached these skills to the ticket (the coder and reviewer receive "
-            f"their full text automatically): {', '.join(names)}. Where relevant, reference them "
-            "in the spec (e.g. 'follow the <skill> procedure') instead of restating their content."
-        )
     try:
         from src.constants import DATA_DIR
         from services.memory.skills import SkillsManager
@@ -862,6 +1052,22 @@ def _skills_context(stage: str, skill_names: List[str], owner: Optional[str]) ->
     except Exception as e:
         logger.warning("ticket_pipeline: skills manager unavailable: %s", e)
         return ""
+
+    def _dir_of(name: str) -> Optional[str]:
+        try:
+            return sm.skill_dir(name, owner=owner)
+        except Exception:
+            return None
+
+    if stage == "formulator":
+        listed = ", ".join(f"{n} ({d})" if (d := _dir_of(n)) else n for n in names)
+        return (
+            "\n\nThe user attached these skills to the ticket (the coder and reviewer receive "
+            f"their full text automatically): {listed}. Where relevant, reference them "
+            "in the spec (e.g. 'follow the <skill> procedure') instead of restating their content. "
+            "The path in brackets is the skill's folder on disk if you want to look at what it "
+            "actually contains before naming it in the spec."
+        )
     parts = []
     omitted = []
     budget = _SKILLS_TOTAL_MAX_CHARS
@@ -881,7 +1087,19 @@ def _skills_context(stage: str, skill_names: List[str], owner: Optional[str]) ->
             continue
         content = _clip_skill(content, limit, name)
         budget -= len(content)
-        parts.append(f"## Skill: {name}\n{content}")
+        # A skill is a FOLDER, and the text below is only its SKILL.md. Skills
+        # that ship scripts/, references/ or data/ tell the agent to run or read
+        # them — without the folder path it cannot, and (observed on a real run)
+        # burns rounds on `find / -name "<skill>"` before it can start.
+        header = f"## Skill: {name}"
+        skill_dir = _dir_of(name)
+        if skill_dir:
+            header += (
+                f"\nFolder on disk (READ-ONLY — never modify a skill): {skill_dir}\n"
+                "Anything the text below tells you to run or read — scripts/, references/, data/ — "
+                "lives in there; use that path directly instead of searching for it."
+            )
+        parts.append(f"{header}\n{content}")
     if not parts:
         return ""
     verb = ("follow their procedures while implementing"
@@ -898,6 +1116,205 @@ def _skills_context(stage: str, skill_names: List[str], owner: Optional[str]) ->
     return block
 
 
+# Tools whose call means "this path on disk was written". The reviewer has no
+# other way to learn what the coder touched: git is deliberately off-limits to
+# every stage (nothing in this pipeline commits, so a diff would describe the
+# USER's uncommitted work, not the coder's), and the coder's own summary is a
+# claim, not evidence. Recording the write calls as they stream past is the one
+# honest source. Deliberately NOT exhaustive — a bash heredoc, a `>` redirect
+# or a script the coder ran can write files too — so the reviewer is told the
+# list is a floor, never a complete diff.
+_WRITE_TOOLS = ("write_file", "edit_file")
+
+
+def _written_path(tool: str, full_command: str) -> Optional[str]:
+    """The path a write tool call targets, or None if it can't be read off.
+
+    The two tools encode their arguments differently (see
+    ``tool_schemas.function_call_to_tool_block``): write_file puts the path on
+    the first line ahead of the content, edit_file passes the whole argument
+    object as JSON. Anything unparseable is dropped rather than guessed — a
+    wrong path in the reviewer's change surface is worse than a short list.
+    """
+    cmd = (full_command or "").strip()
+    if not cmd:
+        return None
+    if tool == "write_file":
+        return cmd.split("\n", 1)[0].strip() or None
+    if tool == "edit_file":
+        try:
+            args = json.loads(cmd)
+        except (json.JSONDecodeError, TypeError):
+            return None
+        path = args.get("path") if isinstance(args, dict) else None
+        return path.strip() if isinstance(path, str) and path.strip() else None
+    return None
+
+
+def _change_surface_block(changed: Optional[List[str]], workspace: Optional[str]) -> str:
+    """The 'files the coder wrote' section of the reviewer's prompt."""
+    if not changed:
+        return ""
+    shown = changed[:40]
+    rel = []
+    for p in shown:
+        if workspace and p.startswith(workspace):
+            p = os.path.relpath(p, workspace)
+        rel.append(p)
+    more = f"\n(+{len(changed) - len(shown)} more)" if len(changed) > len(shown) else ""
+    return (
+        "\n\nFILES THE CODER WROTE (recorded by the harness as the calls happened, not from its "
+        "summary — so this is evidence, not a claim):\n- " + "\n- ".join(rel) + more +
+        "\nRead every one of them. This list is a FLOOR, not a complete diff: the coder can also "
+        "have written files through bash (a redirect, a heredoc, a script it ran), so a file not "
+        "listed here is not proof it was left alone. Use the list to find the change surface fast, "
+        "then check the call sites around it — not as permission to skip looking elsewhere."
+    )
+
+
+# Directory names that hold a project's tests, in preference order.
+_TEST_DIRS = ("tests", "test", "spec", "__tests__")
+# Shared test configuration: changing one of these can affect any test in the
+# project, so a selection built from file references is no longer a safe floor.
+_TEST_WIDE_FILES = frozenset({
+    "conftest.py", "pyproject.toml", "setup.cfg", "setup.py", "tox.ini",
+    "pytest.ini", "package.json", "jest.config.js", "vitest.config.js",
+})
+_MAX_SELECTED_TESTS = 60      # keep the prompt (and the reviewer's run) bounded
+_TEST_SCAN_BYTES = 200_000    # per test file; far above any real test module
+
+
+def _test_root(workspace: str) -> Optional[str]:
+    for name in _TEST_DIRS:
+        path = os.path.join(workspace, name)
+        if os.path.isdir(path):
+            return name
+    return None
+
+
+def _test_refs(rel_path: str) -> Set[str]:
+    """The strings a test would contain if it exercises ``rel_path``.
+
+    For Python the dotted module is the precise signal — it is how a test
+    actually reaches the code — plus the relative path, for tests that read the
+    file as text. The bare basename is deliberately NOT used: "settings.py"
+    matches prose and unrelated paths, and including it tripled the selection
+    for that module with nothing gained. Other languages have no import path we
+    can derive reliably, so they fall back to path and basename.
+    """
+    stem, ext = os.path.splitext(rel_path)
+    if ext == ".py":
+        return {stem.replace(os.sep, "."), rel_path}
+    return {rel_path, os.path.basename(rel_path)}
+
+
+def _related_tests(workspace: Optional[str],
+                   changed: Optional[List[str]]) -> Tuple[List[str], bool]:
+    """Test files that reference the coder's changed files. Never raises.
+
+    Returns ``(paths relative to the workspace, selection_is_unsafe)``.
+
+    Deterministic on purpose, like the code graph and the column transitions:
+    which tests touch a changed module is a fact the harness can establish for
+    free by reading the tree, so it does not belong in a prompt. Asking the
+    model to work it out costs rounds and it may simply run everything instead —
+    which is exactly what went wrong: a Reviewer launched the project's whole
+    suite in the background and spent over half its budget polling it with
+    `sleep`, then died at its ceiling with no verdict recorded.
+    """
+    if not workspace or not changed:
+        return [], False
+    try:
+        root = _test_root(workspace)
+        if not root:
+            return [], False
+        prefix = root + os.sep
+        direct: Set[str] = set()
+        refs: Set[str] = set()
+        unsafe = False
+        for path in changed:
+            rel = os.path.relpath(path, workspace) if os.path.isabs(path) else path
+            rel = rel.replace(os.sep, "/")
+            base = os.path.basename(rel)
+            if base in _TEST_WIDE_FILES:
+                unsafe = True
+                continue
+            if rel.startswith(prefix.replace(os.sep, "/")):
+                # The coder's own new/edited tests always belong in the run.
+                if base.startswith("test_") or base.endswith("_test.py"):
+                    direct.add(rel)
+                continue
+            refs |= _test_refs(rel)
+        hits = set(direct)
+        if refs:
+            for dirpath, _dirs, files in os.walk(os.path.join(workspace, root)):
+                for fn in files:
+                    if not ((fn.startswith("test_") and fn.endswith(".py"))
+                            or fn.endswith("_test.py")):
+                        continue
+                    full = os.path.join(dirpath, fn)
+                    try:
+                        with open(full, encoding="utf-8", errors="replace") as fh:
+                            text = fh.read(_TEST_SCAN_BYTES)
+                    except OSError:
+                        continue
+                    if any(r in text for r in refs):
+                        hits.add(os.path.relpath(full, workspace).replace(os.sep, "/"))
+        return sorted(hits), unsafe
+    except Exception:
+        # A selection is an accelerator; failing to build one must never stop a
+        # review. The reviewer falls back to choosing tests itself.
+        logger.debug("ticket_pipeline: test selection failed", exc_info=True)
+        return [], False
+
+
+def _test_scope_block(changed: Optional[List[str]], workspace: Optional[str]) -> str:
+    """The 'which tests to run' section of the reviewer's prompt."""
+    if not workspace or not _test_root(workspace):
+        return ""
+    tests, unsafe = _related_tests(workspace, changed)
+    if not tests and not unsafe:
+        return (
+            "\n\nTESTS: the harness found no existing test that references the changed files. Do "
+            "NOT fall back to running the whole suite — it cannot tell you anything about this "
+            "change that it did not already tell the coder. Verify each criterion by exercising "
+            "the code yourself through its real entry point."
+        )
+    shown = tests[:_MAX_SELECTED_TESTS]
+    more = (f"\n(+{len(tests) - len(shown)} more — add them if the change surface warrants it)"
+            if len(tests) > len(shown) else "")
+    wide = (
+        "\nNOTE: the change touches shared test configuration, so this list is NOT a reliable "
+        "floor — widen it to the areas that configuration governs before you trust a green run.\n"
+        if unsafe else "")
+    listing = ("\n- " + "\n- ".join(shown) + more) if shown else " (none matched directly)"
+    return (
+        "\n\nTESTS THAT COVER THIS CHANGE (computed by the harness from the files the coder wrote — "
+        "these are the test files that import the changed modules or read them by path):"
+        + listing + "\n" + wide +
+        # The command is emitted in full and never elided: an example ending in
+        # "…" is not runnable, and a reviewer that pastes it anyway gets an
+        # error instead of a test run.
+        "RUN THESE, NOT THE WHOLE SUITE. One command, in the foreground:\n"
+        f"  python -m pytest -q {' '.join(shown)}\n"
+        "The full suite re-runs thousands of tests that cannot be affected by this change; it costs "
+        "you the budget you need for the verdict and tells you nothing extra. This list is a FLOOR "
+        "for the test run, not a ceiling on the review: add a test you can see is relevant, and "
+        "where a criterion needs exercising that no test covers, exercise it yourself."
+    )
+
+
+# Every stage's bash/python tool is spawned with cwd ALREADY set to the
+# workspace (agent_cwd in src/tool_execution.py, bound per turn in
+# execute_tool_block), and PWD is pinned to match. No stage prompt said so: the
+# agent was handed a bare path, drew the only available conclusion, and prefixed
+# `cd /path/to/workspace &&` to every single command for the whole run. Harmless
+# but pure noise, and it made the transcripts read as if the confinement were
+# not working. One sentence next to the path is the whole fix — the fact is the
+# harness's to state, not the model's to guess.
+_CWD_NOTE = "your shell already starts in it, so never `cd` there"
+
+
 def _comments_block(snap: Dict) -> str:
     if not snap.get("comments"):
         return ""
@@ -905,19 +1322,25 @@ def _comments_block(snap: Dict) -> str:
     return "\n\nPrevious comments (most recent last):\n" + "\n".join(lines)
 
 
-def _build_user_message(stage: str, snap: Dict, workspace: Optional[str], feedback: Optional[str]) -> str:
+def _build_user_message(stage: str, snap: Dict, workspace: Optional[str], feedback: Optional[str],
+                        changed: Optional[List[str]] = None) -> str:
     title = snap["title"]
     desc = snap["description"] or "(no description)"
     # For grouped tickets the workspace is already the group's project folder —
     # tell the agent so it treats that folder as the entire project.
     group_note = ""
-    if snap.get("group"):
+    if _title_workspace(title):
+        group_note = ("\nThis ticket's title names an explicit workspace, which is why the directory "
+                      "above is the one you got — treat it as the whole project and work only there.")
+    elif snap.get("group"):
         group_note = (f"\nThis ticket belongs to the project group '{snap['group']}'. The workspace "
-                      "directory above is that project's folder — it is the whole project; work only there.")
+                      "directory above is that project's folder — it is the whole project; work only "
+                      "there. Never work outside it.")
     if stage == "formulator":
         msg = f"# Ticket to reformulate\n\nTitle: {title}\n\nCurrent description:\n{desc}"
         if workspace:
-            msg += f"\n\nWorkspace directory (inspect it to ground your spec in the real code — do not modify it): {workspace}{group_note}"
+            msg += (f"\n\nWorkspace directory (inspect it to ground your spec in the real code — do "
+                    f"not modify it; {_CWD_NOTE}): {workspace}{group_note}")
         if feedback:
             msg += (
                 "\n\nThe Reviewer REJECTED the previous specification (it is the current description "
@@ -929,7 +1352,8 @@ def _build_user_message(stage: str, snap: Dict, workspace: Optional[str], feedba
     if stage == "coder":
         msg = (
             f"# Implement this ticket\n\nTitle: {title}\n\nSpecification:\n{desc}\n\n"
-            f"Workspace directory (all your file/shell work happens here): {workspace}{group_note}"
+            f"Workspace directory (all your file/shell work happens here; {_CWD_NOTE}): "
+            f"{workspace}{group_note}"
             f"{_comments_block(snap)}"
         )
         if workspace:
@@ -941,8 +1365,12 @@ def _build_user_message(stage: str, snap: Dict, workspace: Optional[str], feedba
     # reviewer
     return (
         f"# Review this implementation\n\nTitle: {title}\n\nSpecification the coder had to implement:\n{desc}\n\n"
-        f"Workspace directory to inspect/test: {workspace}{group_note}{_comments_block(snap)}\n\n"
-        "Verify the spec was met exactly, then give your VERDICT (and any EXTRA ideas)."
+        f"Workspace directory to inspect/test ({_CWD_NOTE}): "
+        f"{workspace}{group_note}{_comments_block(snap)}"
+        f"{_change_surface_block(changed, workspace)}"
+        f"{_test_scope_block(changed, workspace)}\n\n"
+        "Verify the spec was met exactly — independently, not by re-running the coder's tests — "
+        "then give your VERDICT (and any EXTRA ideas)."
     )
 
 
@@ -987,6 +1415,7 @@ async def _run_agent(
     grace_task: str = "Summarize what you accomplished and what's still pending. Be concise.",
     tool_timeout: float = 0,
     live: Optional[_LiveProgress] = None,
+    touched: Optional[Set[str]] = None,
 ) -> Tuple[str, Optional[Dict], bool]:
     """Drive stream_agent_loop to completion, collecting the final text.
 
@@ -1002,6 +1431,11 @@ async def _run_agent(
       WHILE STILL WORKING. The agent emits ``rounds_exhausted`` for exactly
       this; ignoring it is how a coder that got cut off mid-verification was
       still reported as "implementation complete".
+
+    ``touched`` — an optional set the caller owns; every path a write tool
+    targets is added to it as the call streams past. An out-parameter rather
+    than a fourth return value so the existing three-tuple contract (and every
+    caller and test stub built on it) is untouched.
     """
     from src.agent_loop import stream_agent_loop
 
@@ -1049,9 +1483,14 @@ async def _run_agent(
                         if live:
                             live.text(data["delta"])
                     elif data.get("type") == "tool_start":
+                        tool = data.get("tool") or "?"
+                        cmd = data.get("full_command") or data.get("command") or ""
+                        if touched is not None and tool in _WRITE_TOOLS:
+                            path = _written_path(tool, cmd)
+                            if path:
+                                touched.add(path)
                         if live:
-                            live.tool_start(data.get("tool") or "?",
-                                            data.get("full_command") or data.get("command") or "")
+                            live.tool_start(tool, cmd)
                     elif data.get("type") == "tool_progress":
                         if live:
                             live.tool_progress(data.get("elapsed_s") or 0, data.get("tail") or "")
@@ -1209,6 +1648,46 @@ def _full(text: str) -> str:
     if len(text) > _COMMENT_MAX_CHARS:
         text = text[:_COMMENT_MAX_CHARS].rstrip() + "\n… [truncated]"
     return text
+
+
+def _one_line(text: str, limit: int = 200) -> str:
+    """Collapse ``text`` to a single line of at most ``limit`` characters.
+
+    The verdict banner on the board card / detail dialog is one line — anything
+    with a newline in it would break the layout, and anything long defeats the
+    purpose of a summary you can read at a glance.
+    """
+    one = " ".join((text or "").split()).strip()
+    if len(one) > limit:
+        # Reserve one character for the ellipsis so the result never exceeds
+        # ``limit`` — the marker is part of the budget, not on top of it.
+        one = one[:limit - 1].rstrip() + "…"
+    return one
+
+
+def _set_outcome(ticket_id: str, owner: Optional[str], result: str, summary: str,
+                 verdict: Optional[str] = None, by: str = "System") -> None:
+    """Record the short, at-a-glance verdict of a finished run.
+
+    Written into ``pipeline_state["outcome"]`` at every point where a run ends,
+    derived purely from the branch the pipeline already took — no extra model
+    call, no log parsing. The board reads it for the card chip and the banner
+    at the top of the detail dialog.
+
+    ``result`` is one of pass/changes/fail/respec/incomplete/unreviewed/
+    stopped/error. Never raises: a failed outcome write must not break a
+    pipeline run that otherwise finished fine.
+    """
+    try:
+        _update_state(ticket_id, owner, outcome={
+            "result": result,
+            "verdict": verdict,
+            "by": by or "System",
+            "summary": _one_line(summary),
+            "at": datetime.datetime.utcnow().isoformat() + "Z",
+        })
+    except Exception:
+        logger.debug("ticket_pipeline: outcome write failed", exc_info=True)
 
 
 # Spec-structure gates: a heading-ish line (markdown #s or **bold**, English or
@@ -1413,8 +1892,11 @@ async def _spec_rescue(ticket_id: str, owner: Optional[str], narration: str,
         prompt += (
             "Now write the FINAL specification from these notes, in exactly the required "
             "structure (## Goal / ## Context / ## Steps / ## Acceptance criteria / "
-            "## Out of scope). Think it through carefully before writing: resolve ambiguities "
-            "conservatively, make every acceptance criterion objectively verifiable, order the "
+            "## Out of scope). Think it through carefully before writing: spec the whole feature — "
+            "including the parts the user would assume without writing them down — and list the "
+            "adjacent ideas you deliberately left out under Out of scope; resolve ambiguities the "
+            "way an experienced colleague on this project would and record the assumption under "
+            "Context; make every acceptance criterion objectively verifiable, order the "
             "steps so each builds on the previous one, and carry over every file path, symbol "
             "name, command and fact the coder will need — the coder is a SMALLER model, has no "
             "web access, and sees ONLY your specification. State only facts your notes verify. "
@@ -1510,17 +1992,27 @@ GRAPH_BUILD_TIMEOUT_S = 180.0
 _graph_locks: Dict[str, asyncio.Lock] = {}
 
 
-def _ticket_workspace(owner: Optional[str], group: Optional[str]) -> Optional[str]:
-    """The folder a ticket's agents work in — the coder workspace, narrowed to
-    the group's project subfolder when the ticket is grouped.
+def _ticket_workspace(owner: Optional[str], group: Optional[str],
+                      title: Optional[str] = None) -> Optional[str]:
+    """The folder a ticket's agents work in.
+
+    Precedence — the rule the whole feature turns on:
+
+    1. a workspace named explicitly in the ticket TITLE ("[workspace: /path]"),
+    2. else the group's workspace (its own root and/or project subfolder) when
+       the ticket is grouped — a grouped ticket NEVER leaves it,
+    3. else the configured coder workspace.
 
     Non-raising twin of the resolution in _run_stage, for callers (like the
     post-coder graph refresh) that only want the path.
     """
     from src.tool_execution import vet_workspace
+    override = _title_workspace(title)
+    if override:
+        return override
     base = vet_workspace(_coder_workspace())
-    if base and group:
-        return _group_workspace(base, owner, group)
+    if group:
+        return _group_workspace(base or "", owner, group)
     return base
 
 
@@ -1582,10 +2074,13 @@ async def _ensure_code_graph(workspace: Optional[str], *, rebuild: bool = False)
 
 # ── The stages ───────────────────────────────────────────────────────────────
 async def _run_stage(stage: str, ticket_id: str, owner: Optional[str],
-                     feedback: Optional[str] = None) -> Tuple[str, Optional[Dict], bool]:
+                     feedback: Optional[str] = None, *,
+                     pulse: Optional["_Pulse"] = None) -> Tuple[str, Optional[Dict], bool]:
     """Run one stage's agent. Returns (text, token usage, hit-round-cap).
 
-    Caller handles routing.
+    Caller handles routing. ``pulse`` is the caller's stall watchdog: it is
+    keyword-only with a default so the many tests that stub this function with
+    the plain ``(stage, ticket_id, owner, feedback=None)`` signature keep working.
 
     Raises RuntimeError('__disabled__') / RuntimeError('__misconfig__:<msg>') for
     the caller to park/skip gracefully.
@@ -1607,14 +2102,21 @@ async def _run_stage(stage: str, ticket_id: str, owner: Optional[str],
     # Coder/reviewer require the workspace; the formulator gets it too (its
     # tools are read-only) so the spec can cite real paths and symbols instead
     # of guessed ones — but optionally: a blind rewrite still beats none.
-    # A grouped ticket narrows the workspace to the group's project subfolder.
+    #
+    # Precedence: an explicit "[workspace: /path]" in the ticket TITLE wins;
+    # otherwise a grouped ticket always stays in its group's workspace (the
+    # group's own root and/or its project subfolder); otherwise the configured
+    # coder workspace.
     from src.tool_execution import vet_workspace
-    workspace = vet_workspace(_coder_workspace())
-    if workspace and snap.get("group"):
-        workspace = _group_workspace(workspace, owner, snap["group"])
-        if not workspace:
-            raise RuntimeError(f"__misconfig__:The workspace folder for group '{snap['group']}' is "
-                               "invalid — it must be a usable folder inside the coder workspace.")
+    workspace = _title_workspace(snap.get("title"))
+    if not workspace:
+        workspace = vet_workspace(_coder_workspace())
+        if snap.get("group"):
+            workspace = _group_workspace(workspace or "", owner, snap["group"])
+            if not workspace:
+                raise RuntimeError(f"__misconfig__:The workspace for group '{snap['group']}' is "
+                                   "invalid — it must be a usable directory (its own workspace "
+                                   "root, or a folder inside the coder workspace).")
     if stage in ("coder", "reviewer") and not workspace:
         raise RuntimeError("__misconfig__:The Coder workspace directory is not set or is invalid.")
 
@@ -1626,7 +2128,7 @@ async def _run_stage(stage: str, ticket_id: str, owner: Optional[str],
     if max_rounds <= 0:
         max_rounds = _STAGE_MAX_ROUNDS.get(stage, 15)
 
-    live = _LiveProgress(ticket_id, owner, stage, name, max_rounds, model=model)
+    live = _LiveProgress(ticket_id, owner, stage, name, max_rounds, model=model, pulse=pulse)
     live.start()   # the ticket shows the stage as live from second one
     try:
         # First contact with a project folder builds the graph, so the agent
@@ -1638,28 +2140,116 @@ async def _run_stage(stage: str, ticket_id: str, owner: Optional[str],
         live.note("")
 
         system = _stage_system_prompt(stage, cfg)
-        user = _build_user_message(stage, snap, workspace, feedback)
+        # The reviewer is handed the change surface the CODER's run recorded —
+        # it runs as its own stage (often after a restart), so the only way it
+        # can know is through pipeline_state.
+        changed = _get_state(ticket_id, owner).get("changed_files") if stage == "reviewer" else None
+        user = _build_user_message(stage, snap, workspace, feedback, changed=changed)
         user += _skills_context(stage, snap.get("skills") or [], owner)
         relevant, disabled = _compute_tools(stage)
+        # Only the coder writes; recording the reviewer's (there are none — it
+        # has no write tools) or the formulator's would just add noise.
+        touched: Optional[Set[str]] = set() if stage == "coder" else None
 
         tool_timeout = _stage_seconds(stage, "tool_timeout", _STAGE_TOOL_TIMEOUT)
 
         logger.info("ticket_pipeline: running %s on ticket %s (model=%s, max_rounds=%d, tool_timeout=%.0fs)",
                     stage, ticket_id[:8], model, max_rounds, tool_timeout)
-        return await _run_agent(
-            system=system, user=user, chat_url=chat_url, model=model, headers=headers,
-            owner=owner, workspace=workspace, relevant=relevant, disabled=disabled,
-            max_rounds=max_rounds,
-            grace_task=_grace_task(stage),
-            tool_timeout=tool_timeout,
-            live=live,
-        )
+        try:
+            return await _run_agent(
+                system=system, user=user, chat_url=chat_url, model=model, headers=headers,
+                owner=owner, workspace=workspace, relevant=relevant, disabled=disabled,
+                max_rounds=max_rounds,
+                grace_task=_grace_task(stage),
+                tool_timeout=tool_timeout,
+                live=live,
+                touched=touched,
+            )
+        finally:
+            # Persist in a finally: a coder run that crashed or ran out of steps
+            # still wrote files, and that is exactly when the reviewer most needs
+            # to know which ones.
+            if touched:
+                _update_state(ticket_id, owner, changed_files=sorted(touched))
     finally:
         # The stage is over either way — leaving the last "running bash…"
         # snapshot behind would show a finished ticket as still working, and a
         # leaked heartbeat would keep writing to a ticket nobody is working on.
         live.stop()
         _clear_live(ticket_id, owner)
+
+
+def _stage_deadlines(stage: str) -> Tuple[float, float]:
+    """(stall_seconds, max_seconds) for ``stage``, both settings-overridable.
+
+    The stall bound is floored above the stage's own tool cap: a single tool call
+    is allowed to run that long in silence, so a stall window at or below it
+    would fire on a healthy stage sitting in one legitimately slow command.
+    """
+    stall = _stage_seconds(stage, "stall_seconds", _STAGE_STALL_SECONDS)
+    tool_timeout = _stage_seconds(stage, "tool_timeout", _STAGE_TOOL_TIMEOUT)
+    stall = max(stall, tool_timeout + _STALL_TOOL_MARGIN_S)
+    ceiling = _stage_seconds(stage, "max_seconds", _STAGE_MAX_SECONDS.get(stage, 3600.0))
+    return stall, ceiling
+
+
+def _stage_coro(stage: str, ticket_id: str, owner: Optional[str],
+                feedback: Optional[str], pulse: "_Pulse"):
+    """Call ``_run_stage``, passing ``pulse`` only if the callable accepts it.
+
+    Many tests monkeypatch ``_run_stage`` with the plain
+    ``(stage, ticket_id, owner, feedback=None)`` signature. Probing keeps those
+    stubs working, where a blanket ``except TypeError`` around the call would
+    also swallow a genuine TypeError raised from inside a real stage.
+    """
+    try:
+        takes_pulse = "pulse" in inspect.signature(_run_stage).parameters
+    except (TypeError, ValueError):
+        takes_pulse = False
+    if takes_pulse:
+        return _run_stage(stage, ticket_id, owner, feedback=feedback, pulse=pulse)
+    return _run_stage(stage, ticket_id, owner, feedback=feedback)
+
+
+async def _watch_stage(coro, pulse: "_Pulse", *, stall: float,
+                       ceiling: float) -> Tuple[Any, str, float]:
+    """Await a stage run under both deadlines.
+
+    Returns ``(result, "", elapsed)`` when the stage finishes on its own, or
+    ``(None, reason, elapsed)`` with reason ``"stall"``/``"ceiling"`` after
+    cancelling it. Exceptions raised by the stage propagate unchanged — the
+    caller's ``__disabled__``/``__misconfig__`` handling depends on that.
+    """
+    task = asyncio.ensure_future(coro)
+    started = time.monotonic()
+    try:
+        while True:
+            done, _ = await asyncio.wait({task}, timeout=_STALL_POLL_S)
+            if done:
+                return task.result(), "", time.monotonic() - started
+            elapsed = time.monotonic() - started
+            if pulse.idle_for() >= stall:
+                reason = "stall"
+            elif ceiling > 0 and elapsed >= ceiling:
+                reason = "ceiling"
+            else:
+                continue
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+            return None, reason, elapsed
+    except BaseException:
+        # Includes the pipeline being stopped by the user: never leave the stage
+        # running detached, still writing to a ticket nobody is driving.
+        if not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+        raise
 
 
 # ── Orchestration ────────────────────────────────────────────────────────────
@@ -1681,28 +2271,18 @@ async def _drive(ticket_id: str, owner: Optional[str]) -> None:
         if stage == "coder" and cfg.get("enabled"):
             _move(ticket_id, owner, "Working", name)
 
-        # Wall-clock backstop. The per-tool cap catches the usual culprit (a
-        # command that never returns), but a stage can also wedge somewhere
-        # with no timeout of its own — and an unattended pipeline that hangs
-        # is indistinguishable from one that is working. Bound it, so it
-        # always ends with a comment saying what happened.
-        budget = _stage_seconds(stage, "max_seconds", _STAGE_MAX_SECONDS.get(stage, 3600.0))
+        # Two different failures, two different deadlines. `stall` is the wedge
+        # detector — no round, no tool, no token for that long means nobody is
+        # home. `ceiling` is the absolute cap for a run that keeps twitching
+        # without converging. Reporting them as one thing is how a working
+        # reviewer got killed at 60 min under a comment claiming it was stuck.
+        stall, ceiling = _stage_deadlines(stage)
+        pulse = _Pulse()
+        aborted = ""
         try:
-            result = await asyncio.wait_for(
-                _run_stage(stage, ticket_id, owner, feedback=feedback), timeout=budget)
-        except asyncio.TimeoutError:
-            _clear_live(ticket_id, owner)
-            logger.warning("ticket_pipeline: stage %s on ticket %s exceeded %.0fs — aborted",
-                           stage, ticket_id[:8], budget)
-            _post_comment(
-                ticket_id, "System",
-                f"⏱️ Stage '{name}' was still running after {budget / 60:.0f} min and was aborted — "
-                "it is almost certainly stuck, not slow. Whatever it wrote to the workspace is still "
-                "there. Check the last activity on this ticket, then re-assign to AI; raise the limit "
-                f"in Settings → Ticket AI Agents → {name} → max_seconds if the work genuinely needs "
-                "longer.")
-            _update_state(ticket_id, owner, status="error", stage=None)
-            return
+            result, aborted, elapsed = await _watch_stage(
+                _stage_coro(stage, ticket_id, owner, feedback, pulse),
+                pulse, stall=stall, ceiling=ceiling)
         except RuntimeError as e:
             msg = str(e)
             if msg == "__disabled__":
@@ -1713,9 +2293,61 @@ async def _drive(ticket_id: str, owner: Optional[str]) -> None:
                 continue
             if msg.startswith("__misconfig__:"):
                 _post_comment(ticket_id, "System", f"⚠️ {msg.split(':', 1)[1]} — pipeline paused.")
+                _set_outcome(ticket_id, owner, result="error", by="System",
+                             summary="Pipeline paused: " + msg.split(':', 1)[1])
                 _update_state(ticket_id, owner, status="error")
                 return
             raise
+        except asyncio.TimeoutError:
+            # Raised from INSIDE the stage (an inner wait_for of its own), not by
+            # our watchdog. Same thing to the user — it ran out of time — so give
+            # it the same specific outcome rather than letting it surface as a
+            # generic "Pipeline error" from the caller's catch-all.
+            _clear_live(ticket_id, owner)
+            logger.warning("ticket_pipeline: stage %s on ticket %s timed out internally",
+                           stage, ticket_id[:8])
+            _post_comment(
+                ticket_id, "System",
+                f"⏱️ Stage '{name}' timed out and was aborted. Whatever it wrote to the workspace "
+                "is still there; re-assign to AI to retry.")
+            _set_outcome(ticket_id, owner, result="error", by="System",
+                         summary=f"Stage '{name}' timed out — nothing was verified.")
+            _update_state(ticket_id, owner, status="error", stage=None)
+            return
+        if aborted:
+            _clear_live(ticket_id, owner)
+            mins = elapsed / 60
+            last = pulse.what.strip()
+            # Say what it was last seen doing: with a background job polled by
+            # `sleep`, that one line is the difference between "the reviewer is
+            # broken" and "the reviewer is waiting on a 50-minute test run".
+            where = f"\n\nLast activity: `{_one_line(last, 200)}`" if last else ""
+            if aborted == "stall":
+                logger.warning("ticket_pipeline: stage %s on ticket %s made no progress for %.0fs "
+                               "— aborted after %.0fs", stage, ticket_id[:8], stall, elapsed)
+                _post_comment(
+                    ticket_id, "System",
+                    f"⏱️ Stage '{name}' did nothing for {stall / 60:.0f} min and was aborted — no "
+                    "round, no tool call, no output, so it was genuinely wedged rather than slow. "
+                    "Whatever it wrote to the workspace is still there; re-assign to AI to retry."
+                    + where)
+                summary = (f"Stage '{name}' was wedged for {stall / 60:.0f} min and was aborted — "
+                           "nothing was verified.")
+            else:
+                logger.warning("ticket_pipeline: stage %s on ticket %s hit the %.0fs ceiling while "
+                               "still active — aborted", stage, ticket_id[:8], ceiling)
+                _post_comment(
+                    ticket_id, "System",
+                    f"⏱️ Stage '{name}' hit its {ceiling / 60:.0f} min ceiling and was aborted. It "
+                    "was still working when it was cut off — this is a budget limit, not a crash, so "
+                    "its work is unfinished rather than wrong. Whatever it wrote to the workspace is "
+                    "still there. Re-assign to AI to continue, or give it more room in Settings → "
+                    f"Ticket AI Agents → {name} → 'Max seconds'." + where)
+                summary = (f"Stage '{name}' ran out of time after {mins:.0f} min while still "
+                           "working — its result is incomplete, not verified.")
+            _set_outcome(ticket_id, owner, result="error", by="System", summary=summary)
+            _update_state(ticket_id, owner, status="error", stage=None)
+            return
 
         # Tests may stub _run_stage with bare text or a 2-tuple; real runs
         # return (text, usage, exhausted).
@@ -1786,6 +2418,9 @@ async def _drive(ticket_id: str, owner: Optional[str]) -> None:
                               "nothing was implemented. Pipeline paused; ticket moved back to Ready. "
                               "Check the Coder model/endpoint (Settings → Ticket AI Agents), then re-assign to AI.",
                               meta=meta)
+                _set_outcome(ticket_id, owner, result="incomplete", by=name,
+                             summary="Coder returned no output — nothing was implemented; "
+                                     "ticket back in Ready.")
                 _move(ticket_id, owner, "Ready", name)
                 _update_state(ticket_id, owner, status="error", stage=None)
                 return
@@ -1812,14 +2447,18 @@ async def _drive(ticket_id: str, owner: Optional[str]) -> None:
                               "whatever landed in the workspace so far. Raise the round cap "
                               "(Settings → Ticket AI Agents → Coder → max_rounds), narrow the ticket, then "
                               "re-assign to AI.\n" + _full(text), meta=meta)
+                _set_outcome(ticket_id, owner, result="incomplete", by=name,
+                             summary=f"Coder ran out of steps {coder_cap_runs}× — "
+                                     "implementation incomplete and not reviewed.")
                 _update_state(ticket_id, owner, status="error", stage=None)
                 return
             coder_cap_runs = 0
             # The coder just changed the code, so the graph is now stale. Refresh
             # it here rather than asking the agent to: the reviewer and the next
             # coder run both start from an accurate map, at zero round cost.
+            _snap_now = _ticket_snapshot(ticket_id, owner) or {}
             await _ensure_code_graph(
-                _ticket_workspace(owner, (_ticket_snapshot(ticket_id, owner) or {}).get("group")),
+                _ticket_workspace(owner, _snap_now.get("group"), _snap_now.get("title")),
                 rebuild=True)
             _post_comment(ticket_id, name, "🛠️ Implementation in the workspace complete. → Reviewable\n" + _full(text), meta=meta)
             _move(ticket_id, owner, "Reviewable", name)
@@ -1843,11 +2482,17 @@ async def _drive(ticket_id: str, owner: Optional[str]) -> None:
                         "⚠️ The Reviewer produced no usable review — it ended without MET/NOT MET lines "
                         "and without a VERDICT. Nothing is inferred from that: the ticket stays in "
                         "Reviewable rather than being given a made-up verdict.\n"
-                        "Check the run's rounds and the endpoint's context length (a stage prompt that "
-                        "gets trimmed loses the output format it was told to follow), then re-assign to "
-                        "AI.\n" + _full(text),
+                        "The run's own output is below. If it stops after an opening sentence, the run "
+                        "died rather than declined — check the server log for that stage for "
+                        "'FAILED to convert native call' (a tool the model was offered but the loop "
+                        "cannot execute) or a stream error. If it explored but never concluded, raise "
+                        "the round cap or the endpoint's context length. Then re-assign to AI.\n"
+                        + _full(text),
                         meta=meta,
                     )
+                    _set_outcome(ticket_id, owner, result="incomplete", by=name,
+                                 summary="Reviewer produced no usable review (no MET lines, no "
+                                         "VERDICT) — stays in Reviewable.")
                     _update_state(ticket_id, owner, status="error", stage=None)
                     stage = None
                     continue
@@ -1868,6 +2513,9 @@ async def _drive(ticket_id: str, owner: Optional[str]) -> None:
                     f"'{verdict}' is not a verdict — the ticket stays in Reviewable instead of "
                     "being sent round again. Raise the round cap (Settings → Ticket AI Agents → "
                     "Reviewer → max_rounds) or review by hand.\n" + _full(text), meta=meta)
+                _set_outcome(ticket_id, owner, result="incomplete", by=name, verdict=verdict,
+                             summary=f"Reviewer ran out of steps before finishing — its "
+                                     f"'{verdict}' is not a verdict; stays in Reviewable.")
                 _update_state(ticket_id, owner, status="error", stage=None)
                 stage = None
                 continue
@@ -1884,6 +2532,9 @@ async def _drive(ticket_id: str, owner: Optional[str]) -> None:
 
             if verdict == "PASS":
                 _post_comment(ticket_id, name, "✅ Review passed – specification met. → Done\n" + _full(text), meta=meta)
+                _set_outcome(ticket_id, owner, result="pass", by=name, verdict="PASS",
+                             summary="Review passed — every acceptance criterion met. "
+                                     "Ticket moved to Done.")
                 _move(ticket_id, owner, "Done", name)
                 _update_state(ticket_id, owner, status="done", stage=None)
                 stage = None
@@ -1904,6 +2555,9 @@ async def _drive(ticket_id: str, owner: Optional[str]) -> None:
                         "would change nothing. The ticket stays in Reviewable.\n"
                         "Fix: enable Settings → Ticket AI Agents → Formulator, or write the ticket with "
                         "explicit acceptance criteria yourself.\n" + _full(text), meta=meta)
+                    _set_outcome(ticket_id, owner, result="respec", by=name, verdict="RESPEC",
+                                 summary="Reviewer wants the spec rewritten, but the Formulator "
+                                         "stage is disabled — stays in Reviewable.")
                     _update_state(ticket_id, owner, status="error", stage=None)
                     stage = None
                     continue
@@ -1916,6 +2570,9 @@ async def _drive(ticket_id: str, owner: Optional[str]) -> None:
                                   f"🚧 Review 'RESPEC' after {respecs} re-spec(s) – the specification is still "
                                   "unusable; please check manually. (stays in Reviewable)\n" + _full(text),
                                   meta=meta)
+                    _set_outcome(ticket_id, owner, result="respec", by=name, verdict="RESPEC",
+                                 summary=f"Specification still unusable after {respecs} "
+                                         "re-spec(s) — check manually.")
                     _update_state(ticket_id, owner, status="error")
                     stage = None
                 else:
@@ -1932,6 +2589,11 @@ async def _drive(ticket_id: str, owner: Optional[str]) -> None:
                 retries = int(state.get("coder_retries") or 0)
                 if retries >= MAX_CODER_RETRIES:
                     _post_comment(ticket_id, name, f"🚧 Review '{verdict}' after {retries} revisions – please check manually. (stays in Reviewable)\n" + _full(text), meta=meta)
+                    _set_outcome(ticket_id, owner,
+                                 result="fail" if verdict == "FAIL" else "changes",
+                                 by=name, verdict=verdict,
+                                 summary=f"Review '{verdict}' after {retries} revisions — "
+                                         "not accepted, check manually.")
                     _update_state(ticket_id, owner, status="error")
                     stage = None
                 else:
@@ -1957,6 +2619,8 @@ def _skip_stage(ticket_id: str, owner: Optional[str], stage: str) -> Optional[st
         return "reviewer"
     # reviewer disabled -> nothing left to do
     _move(ticket_id, owner, "Done", "System")
+    _set_outcome(ticket_id, owner, result="unreviewed", by="System",
+                 summary="Reviewer stage is disabled — moved to Done without a review.")
     _update_state(ticket_id, owner, status="done", stage=None)
     return None
 
@@ -1988,10 +2652,14 @@ async def _run_pipeline(ticket_id: str, owner: Optional[str]) -> None:
         # Deliberate stop via stop() — record it and end the task cleanly.
         logger.info("ticket_pipeline: %s stopped by user", ticket_id[:8])
         _post_comment(ticket_id, "System", "⏹️ AI pipeline stopped by user.")
+        _set_outcome(ticket_id, owner, result="stopped", by="System",
+                     summary="AI pipeline stopped by user.")
         _update_state(ticket_id, owner, status="stopped", stage=None, feedback=None)
     except Exception as e:
         logger.exception("ticket_pipeline: unhandled error for %s", ticket_id)
         _post_comment(ticket_id, "System", f"⚠️ Pipeline error: {str(e)[:200]} — paused.")
+        _set_outcome(ticket_id, owner, result="error", by="System",
+                     summary=f"Pipeline error: {str(e)[:150]}")
         _update_state(ticket_id, owner, status="error")
     finally:
         _clear_live(ticket_id, owner)
@@ -2073,6 +2741,8 @@ async def stop(ticket_id: str, owner: Optional[str]) -> bool:
         _update_state(ticket_id, owner, status="stopped", stage=None, feedback=None,
                       live=None, ai_resume=None, ai_queued_at=None)
         _post_comment(ticket_id, "System", "⏹️ Taken out of the AI queue.")
+        _set_outcome(ticket_id, owner, result="stopped", by="System",
+                     summary="Taken out of the AI queue before it ran.")
         return True
     state = _get_state(ticket_id, owner)
     if state.get("status") in ("queued", "running"):
@@ -2081,6 +2751,8 @@ async def stop(ticket_id: str, owner: Optional[str]) -> bool:
         _update_state(ticket_id, owner, status="stopped", stage=None, feedback=None,
                       live=None, ai_resume=None)
         _post_comment(ticket_id, "System", "⏹️ AI pipeline stopped.")
+        _set_outcome(ticket_id, owner, result="stopped", by="System",
+                     summary="AI pipeline stopped.")
         return True
     return False
 
@@ -2333,6 +3005,9 @@ async def restore_ai_queue() -> Dict[str, int]:
                     f"{MAX_RESTART_RESUMES} automatic retries this ticket is parked instead of "
                     "picked up again. Re-assign it to the AI once it is clear why the restarts "
                     "keep happening.")
+                _set_outcome(ticket_id, owner, result="error", by="System",
+                             summary=f"Parked after {MAX_RESTART_RESUMES} server restarts "
+                                     f"during '{name}'.")
                 abandoned += 1
                 continue
             _update_state(ticket_id, owner, status="stopped", live=None,
@@ -2386,8 +3061,11 @@ async def enroll_and_start(ticket_id: str, owner: Optional[str]) -> bool:
     state = _get_state(ticket_id, owner)
     resume_stage = state.get("stage") if state.get("ai_resume") else None
     # Leaving the queue and (re)entering the pipeline: the marker goes with it.
+    # `outcome` too: a run that is starting again must not keep showing the
+    # verdict of the previous one ("✅ Passed" on a ticket the AI is re-doing).
     updates: Dict[str, Any] = {
         "enrolled": True, "status": "queued", "ai_queued_at": None, "ai_resume": None,
+        "outcome": None,
     }
     if resume_stage:
         updates["stage"] = resume_stage          # keep feedback + retry counters

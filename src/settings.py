@@ -61,15 +61,27 @@ DEFAULT_SETTINGS = {
         # stage default — currently xhigh for the formulator only). Applies
         # to Anthropic models that support adaptive thinking; others just get
         # the extra synthesis pass.
+        # max_seconds: absolute wall-clock ceiling for one stage run; 0 = the
+        # stage default (_STAGE_MAX_SECONDS). It MUST be listed here and written
+        # by the settings form: the abort comment tells the user to raise it,
+        # and before it existed as a real field that advice was impossible to
+        # follow — the panel rebuilds ticket_agents from a fixed key set, so a
+        # hand-edited settings.json value was dropped on the next save.
+        # stall_seconds: how long a stage may produce NO activity (round, tool,
+        # token) before it counts as wedged; 0 = _STAGE_STALL_SECONDS. Floored
+        # above the stage's tool_timeout in _stage_deadlines.
         "formulator": {"enabled": False, "name": "Formulator",
                        "system_prompt": "", "endpoint_id": "", "model": "",
-                       "max_rounds": 0, "effort": ""},
+                       "max_rounds": 0, "effort": "",
+                       "max_seconds": 0, "stall_seconds": 0},
         "coder":      {"enabled": False, "name": "Coder",
                        "system_prompt": "", "endpoint_id": "", "model": "",
-                       "workspace": "", "max_rounds": 0},
+                       "workspace": "", "max_rounds": 0,
+                       "max_seconds": 0, "stall_seconds": 0},
         "reviewer":   {"enabled": False, "name": "Reviewer",
                        "system_prompt": "", "endpoint_id": "", "model": "",
-                       "max_rounds": 0},
+                       "max_rounds": 0,
+                       "max_seconds": 0, "stall_seconds": 0},
     },
     # Public base URL used to build clickable deep-links in outgoing alerts
     # (e.g., urgency alert email). Example: "https://chat.example.com"

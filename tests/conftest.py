@@ -10,12 +10,24 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 # Importing core.database below runs init_db() at import time, and its default
 # (sqlite:///./data/app.db) can't be opened in a clean worktree because SQLite
 # won't create the missing ./data parent dir - pytest then dies during
-# collection, before any test module loads. Default to an in-memory DB for the
-# test session so collection is deterministic and writes no repo-local
-# artifacts. An explicit DATABASE_URL (a real test/CI database) is preserved.
-# This only unblocks collection/import-time init; it does not provide a shared
-# file-backed DB across processes - tests needing that must set DATABASE_URL.
-os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
+# collection, before any test module loads. Use an in-memory DB for the test
+# session so collection is deterministic and writes no repo-local artifacts.
+#
+# This ASSIGNS rather than setdefault()s, because a DATABASE_URL inherited from
+# the surrounding process is not a decision about where tests should write. The
+# app container sets DATABASE_URL=sqlite:///./data/app.db for the server, and
+# every suite run inside it silently inherited that - including the ticket AI's,
+# which runs pytest in there. The suite then wrote to a real 29 MB database in
+# the working tree instead of :memory:. That is the reason for this line: a test
+# run must not be able to touch application data by inheriting a variable nobody
+# aimed at it. (It is NOT a speed fix - measured, the suite takes the same ~145s
+# either way.)
+#
+# A genuine test/CI database is still supported, but it has to be asked for by
+# name so a deployment variable can never be mistaken for one.
+os.environ["DATABASE_URL"] = (
+    os.environ.get("ODYSSEUS_TEST_DATABASE_URL") or "sqlite:///:memory:"
+)
 
 # Pre-import real heavy modules BEFORE any test file's module-level stubs can
 # replace them with MagicMock. Some test files (e.g. test_llm_core_sanitize_*)

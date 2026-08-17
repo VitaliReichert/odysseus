@@ -89,6 +89,21 @@ MAX_DIFF_LINES = 400            # cap for edit_file unified-diff display
 # re-sends the whole history every round, so without this every old fetched
 # page / command dump keeps getting re-billed until the run ends. 0 disables.
 AGENT_HISTORY_COMPACT_CHARS = int(os.getenv("ODYSSEUS_AGENT_HISTORY_COMPACT_CHARS") or 160_000)
+# Minimum a sweep must actually save before it is allowed to run. A sweep
+# rewrites messages in the MIDDLE of the history, which invalidates the
+# Anthropic prompt-cache prefix: the next round re-writes the whole transcript
+# (billed at 1.25x input) instead of re-reading it (0.1x). Measured on a real
+# 177-round coder run: a sweep costs ~86k base-input-equivalent tokens and each
+# 1k chars it trims saves ~25 of those per later round — so a sweep only pays
+# back if it trims tens of thousands of chars. Without this floor the sweep
+# fires every time the transcript nudges back over the threshold (67 times in
+# that run, ~6.5k chars each) and is a guaranteed net loss every time. 0
+# disables the floor (restores the old sweep-on-every-crossing behaviour).
+AGENT_HISTORY_COMPACT_MIN_GAIN_CHARS = int(
+    os.getenv("ODYSSEUS_AGENT_HISTORY_COMPACT_MIN_GAIN_CHARS") or 40_000)
+# Safety valve: past this multiple of the compaction budget, sweep regardless of
+# how little it saves — an oversized transcript costs more than a cache miss.
+AGENT_HISTORY_COMPACT_FORCE_FACTOR = 2.0
 
 # Verbose per-stage stats on ticket-AI comments: which tools the stage agent
 # called and how often, on top of the rounds/tokens/cost badge that is always

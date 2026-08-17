@@ -12,6 +12,7 @@ helpers from routes.ticket_routes, keeping the audit trail identical whether a
 ticket is changed from the UI or by an agent (notes.py imports from
 routes.calendar_routes the same way).
 """
+import json as _json
 import logging
 import uuid as _uuid
 from typing import Dict, Optional
@@ -26,7 +27,8 @@ async def do_manage_tickets(content: str, owner: Optional[str] = None) -> Dict:
     from sqlalchemy import func as _func
     from core.database import SessionLocal, Ticket, TicketComment, TicketEvent, TicketGroup, TICKET_STATUSES
     from routes.ticket_routes import (_log_event, _renumber_column, _ensure_group,
-                                      _get_group, safe_group_folder)
+                                      _get_group, safe_group_folder,
+                                      safe_group_workspace)
 
     try:
         args = _parse_tool_args(content)
@@ -53,6 +55,9 @@ async def do_manage_tickets(content: str, owner: Optional[str] = None) -> Dict:
         "new_group": "create_group", "add_group": "create_group", "create_project": "create_group",
         "edit_group": "update_group", "rename_group": "update_group",
         "remove_group": "delete_group", "drop_group": "delete_group",
+        "archive_ticket": "archive", "to_archive": "archive",
+        "restore": "unarchive", "from_archive": "unarchive",
+        "archive_all_done": "archive_done", "clear_done": "archive_done",
     }
     action = _ACTION_ALIASES.get(raw_action, raw_action)
     # Models routinely send near-miss parameter names — normalise them instead
@@ -116,12 +121,37 @@ async def do_manage_tickets(content: str, owner: Optional[str] = None) -> Dict:
                 lines.append(f"- [{t.id[:8]}] {t.title or '(untitled)'}{prio}{who}{grp}")
         return "\n".join(lines)
 
+    def _fmt_archive(tickets) -> str:
+        """Archived tickets have no board position — one flat list, column in ()."""
+        lines = [f"### Archive ({len(tickets)})"]
+        for t in tickets:
+            prio = f" !{t.priority}" if t.priority else ""
+            who = f" @{t.assignee}" if t.assignee else ""
+            grp = f" #{t.group_name}" if getattr(t, "group_name", None) else ""
+            lines.append(f"- [{t.id[:8]}] {t.title or '(untitled)'}{prio}{who}{grp} ({t.status})")
+        return "\n".join(lines)
+
     def _fmt_detail(t) -> str:
         lines = [
             f"**{t.title or '(untitled)'}** [{t.id[:8]}]",
             f"Column: {t.status} · Priority: {t.priority or '—'} · Assignee: {t.assignee or '—'}"
             f" · Group: {getattr(t, 'group_name', None) or '—'}",
         ]
+        if getattr(t, "archived", False):
+            lines.append("Archived: yes")
+        # The AI pipeline records a one-line verdict of its last run in
+        # pipeline_state["outcome"]; surface it here so ticket_lookup /
+        # action=view answer "did it work?" without reading every comment.
+        raw_state = getattr(t, "pipeline_state", None)
+        if raw_state:
+            try:
+                outcome = (_json.loads(raw_state) or {}).get("outcome")
+            except (_json.JSONDecodeError, TypeError):
+                outcome = None
+            if isinstance(outcome, dict) and outcome.get("result"):
+                lines.append(
+                    f"AI result: {outcome.get('result')} — {outcome.get('summary') or ''}"
+                    f" (by {outcome.get('by') or 'System'})")
         if getattr(t, "parent_id", None):
             p = db.query(Ticket).filter(Ticket.id == t.parent_id).first()
             if p:
@@ -170,6 +200,9 @@ async def do_manage_tickets(content: str, owner: Optional[str] = None) -> Dict:
         """Enrol a 'New' ticket into the AI pipeline (mirrors POST /api/tickets/{id}/assign-ai)."""
         from src.ticket_pipeline import (ai_queue_snapshot, enqueue_ticket_for_ai,
                                          is_active, missing_config)
+        if getattr(t, "archived", False):
+            return {"error": "This ticket is archived — restore it (action='unarchive') before handing it to the AI.",
+                    "exit_code": 1}
         if t.status != "New":
             return {"error": f"A ticket can only be handed to the AI from the 'New' column (this one is in '{t.status}').",
                     "exit_code": 1}
@@ -212,6 +245,16 @@ async def do_manage_tickets(content: str, owner: Optional[str] = None) -> Dict:
             group_filter = str(args.get("group") or "").strip()
             if group_filter:
                 q = q.filter(_func.lower(Ticket.group_name) == group_filter.lower())
+            raw_archived = args.get("archived")
+            want_archived = (raw_archived is True or
+                             str(raw_archived or "").strip().lower() in ("true", "1", "yes"))
+            if want_archived:
+                q = q.filter(Ticket.archived == True)  # noqa: E712
+                tickets = q.order_by(Ticket.updated_at.desc()).all()
+                if not tickets:
+                    return {"response": "The archive is empty.", "exit_code": 0}
+                return {"results": _fmt_archive(tickets), "exit_code": 0}
+            q = q.filter((Ticket.archived.is_(None)) | (Ticket.archived == False))  # noqa: E712
             tickets = q.order_by(Ticket.position.asc()).all()
             if not tickets:
                 if group_filter:
@@ -418,9 +461,11 @@ async def do_manage_tickets(content: str, owner: Optional[str] = None) -> Dict:
             lines = ["### Ticket groups"]
             for g in groups:
                 n = counts.get((g.name or "").lower(), 0)
-                folder = f" · folder: {g.folder}" if g.folder else " · folder: (whole workspace)"
+                root = getattr(g, "workspace", None)
+                ws = f" · workspace: {root}" if root else " · workspace: (coder workspace)"
+                folder = f" · folder: {g.folder}" if g.folder else " · folder: (workspace root)"
                 desc = f" — {g.description}" if g.description else ""
-                lines.append(f"- **{g.name}** ({n} tickets){folder}{desc}")
+                lines.append(f"- **{g.name}** ({n} tickets){ws}{folder}{desc}")
             return {"results": "\n".join(lines), "exit_code": 0}
 
         elif action == "create_group":
@@ -433,13 +478,19 @@ async def do_manage_tickets(content: str, owner: Optional[str] = None) -> Dict:
             if folder is not None and safe_group_folder(str(folder)) is None:
                 return {"error": f"Invalid folder '{folder}': it must be a relative path inside the "
                                  "workspace (no '..', no absolute paths).", "exit_code": 1}
-            g = _ensure_group(db, owner, gname, folder=folder,
+            workspace = args.get("workspace")
+            if workspace is not None and safe_group_workspace(str(workspace)) is None:
+                return {"error": f"Invalid workspace '{workspace}': it must be an existing, "
+                                 "non-sensitive directory.", "exit_code": 1}
+            g = _ensure_group(db, owner, gname, folder=folder, workspace=workspace,
                               color=args.get("color"), description=args.get("description"))
             if not g:
                 return {"error": f"Invalid group name '{gname}'", "exit_code": 1}
             db.commit()
-            return {"response": f"Group '{g.name}' created (workspace folder: {g.folder or '(whole workspace)'}). "
-                                "Assign tickets to it with action='set_group'.", "exit_code": 0}
+            return {"response": f"Group '{g.name}' created (workspace: "
+                                f"{getattr(g, 'workspace', None) or '(coder workspace)'}, folder: "
+                                f"{g.folder or '(workspace root)'}). Every ticket in this group is worked "
+                                "on there. Assign tickets to it with action='set_group'.", "exit_code": 0}
 
         elif action == "update_group":
             gname = str(args.get("name") or args.get("group") or "").strip()
@@ -460,6 +511,14 @@ async def do_manage_tickets(content: str, owner: Optional[str] = None) -> Dict:
                     t.group_name = new_name
                 g.name = new_name[:100]
                 changed = True
+            if "workspace" in args and args["workspace"] is not None:
+                safe_ws = safe_group_workspace(str(args["workspace"]))
+                if safe_ws is None:
+                    return {"error": f"Invalid workspace '{args['workspace']}': it must be an existing, "
+                                     "non-sensitive directory.", "exit_code": 1}
+                if (safe_ws or None) != (getattr(g, "workspace", None) or None):
+                    g.workspace = safe_ws or None
+                    changed = True
             if "folder" in args and args["folder"] is not None:
                 safe = safe_group_folder(str(args["folder"]))
                 if safe is None:
@@ -474,8 +533,9 @@ async def do_manage_tickets(content: str, owner: Optional[str] = None) -> Dict:
             if not changed:
                 return {"response": "No changes applied.", "exit_code": 0}
             db.commit()
-            return {"response": f"Group '{g.name}' updated (folder: {g.folder or '(whole workspace)'}).",
-                    "exit_code": 0}
+            return {"response": f"Group '{g.name}' updated (workspace: "
+                                f"{getattr(g, 'workspace', None) or '(coder workspace)'}, folder: "
+                                f"{g.folder or '(workspace root)'}).", "exit_code": 0}
 
         elif action == "delete_group":
             gname = str(args.get("name") or args.get("group") or "").strip()
@@ -495,6 +555,47 @@ async def do_manage_tickets(content: str, owner: Optional[str] = None) -> Dict:
             return {"response": f"Group '{title}' deleted; {n} ticket(s) are now ungrouped "
                                 "(the tickets themselves were kept).", "exit_code": 0}
 
+        elif action == "archive":
+            t, err = _resolve(args.get("id", ""))
+            if err:
+                return err
+            t.archived = True
+            _log_event(db, t.id, "archived", actor, field="status", from_value=t.status)
+            _renumber_column(db, owner, t.status, exclude_id=t.id)
+            db.commit()
+            return {"response": f"Ticket \"{t.title}\" moved to the archive.", "exit_code": 0}
+
+        elif action == "unarchive":
+            t, err = _resolve(args.get("id", ""))
+            if err:
+                return err
+            if t.status not in TICKET_STATUSES:
+                t.status = "New"
+            t.archived = False
+            siblings = _renumber_column(db, owner, t.status, exclude_id=t.id)
+            t.position = len(siblings)
+            _log_event(db, t.id, "unarchived", actor, field="status", to_value=t.status)
+            db.commit()
+            return {"response": f"Ticket \"{t.title}\" restored from the archive to '{t.status}'.",
+                    "exit_code": 0}
+
+        elif action == "archive_done":
+            q = db.query(Ticket).filter(Ticket.status == "Done")
+            if owner is not None:
+                q = q.filter(Ticket.owner == owner)
+            q = q.filter((Ticket.archived.is_(None)) | (Ticket.archived == False))  # noqa: E712
+            group_filter = str(args.get("group") or "").strip()
+            if group_filter:
+                q = q.filter(_func.lower(Ticket.group_name) == group_filter.lower())
+            rows = q.all()
+            for t in rows:
+                t.archived = True
+                _log_event(db, t.id, "archived", actor, field="status", from_value=t.status)
+            db.commit()
+            if not rows:
+                return {"response": "No tickets in Done to archive.", "exit_code": 0}
+            return {"response": f"Archived {len(rows)} ticket(s) from Done.", "exit_code": 0}
+
         elif action == "delete":
             t, err = _resolve(args.get("id", ""))
             if err:
@@ -513,7 +614,8 @@ async def do_manage_tickets(content: str, owner: Optional[str] = None) -> Dict:
         else:
             return {
                 "error": (f"Unknown action: {action}. Use list/view/create/update/move/comment/assign_ai/"
-                          "stop_ai/delete or set_group/list_groups/create_group/update_group/delete_group"),
+                          "stop_ai/delete, archive/unarchive/archive_done "
+                          "or set_group/list_groups/create_group/update_group/delete_group"),
                 "exit_code": 1,
             }
     except Exception as e:
@@ -539,7 +641,7 @@ async def do_ticket_lookup(content: str, owner: Optional[str] = None) -> Dict:
         return {"error": "Invalid JSON arguments", "exit_code": 1}
     tid = next((args[k] for k in ("id", "ticket_id", "ticket", "uuid") if args.get(k)), None)
     safe: Dict = {"action": "view", "id": tid} if tid else {"action": "list"}
-    for k in ("status", "group"):
+    for k in ("status", "group", "archived"):
         if args.get(k):
             safe[k] = args[k]
     return await do_manage_tickets(_json.dumps(safe), owner=owner)

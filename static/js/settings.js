@@ -2332,6 +2332,7 @@ async function initTicketAgents() {
       model: el('set-ta-' + stage + '-model'),
       prompt: el('set-ta-' + stage + '-prompt'),
       rounds: el('set-ta-' + stage + '-rounds'),
+      seconds: el('set-ta-' + stage + '-seconds'),
       workspace: stage === 'coder' ? el('set-ta-coder-workspace') : null,
     };
   }
@@ -2353,6 +2354,14 @@ async function initTicketAgents() {
         model: (c.model && c.model.value) || '',
         // 0 = use the stage default round cap (backend _STAGE_MAX_ROUNDS)
         max_rounds: (c.rounds && parseInt(c.rounds.value, 10)) || 0,
+        // 0 = use the stage default ceiling (backend _STAGE_MAX_SECONDS). This
+        // object REPLACES the stored one, so every key the backend reads has to
+        // be collected here or saving the panel silently drops it.
+        max_seconds: (c.seconds && parseInt(c.seconds.value, 10)) || 0,
+        // Not exposed as a field: the wedge detector is a safety net, not a
+        // tuning knob. Carried through so saving cannot wipe an operator's
+        // hand-set value in settings.json.
+        stall_seconds: (cfgAll[stage] && cfgAll[stage].stall_seconds) || 0,
       };
       if (stage === 'coder') cfg.workspace = (c.workspace && c.workspace.value.trim()) || '';
       out[stage] = cfg;
@@ -2399,6 +2408,7 @@ async function initTicketAgents() {
     if (c.ep && cfg.endpoint_id) c.ep.value = cfg.endpoint_id;
     fillModels(c.model, c.ep ? c.ep.value : '', cfg.model || '');
     if (c.rounds) c.rounds.value = cfg.max_rounds > 0 ? cfg.max_rounds : '';
+    if (c.seconds) c.seconds.value = cfg.max_seconds > 0 ? cfg.max_seconds : '';
     if (c.workspace) c.workspace.value = cfg.workspace || '';
 
     if (c.ep) c.ep.addEventListener('change', function() { fillModels(c.model, c.ep.value, ''); save(); });
@@ -2407,6 +2417,7 @@ async function initTicketAgents() {
     if (c.name) c.name.addEventListener('change', save);
     if (c.prompt) c.prompt.addEventListener('change', save);
     if (c.rounds) c.rounds.addEventListener('change', save);
+    if (c.seconds) c.seconds.addEventListener('change', save);
     if (c.workspace) c.workspace.addEventListener('change', save);
   });
 

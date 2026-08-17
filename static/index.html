@@ -1516,6 +1516,7 @@
               <div class="settings-row"><label class="settings-label">Endpoint</label><span class="adm-model-logo" id="set-ta-formulator-ep-logo" style="display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;flex-shrink:0;opacity:0.9;color:var(--fg);"></span><select id="set-ta-formulator-ep" class="settings-select"></select></div>
               <div class="settings-row"><label class="settings-label">Model</label><span class="adm-model-logo" id="set-ta-formulator-model-logo" style="display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;flex-shrink:0;opacity:0.9;color:var(--fg);"></span><select id="set-ta-formulator-model" class="settings-select"></select></div>
               <div class="settings-row"><label class="settings-label">Max rounds</label><input type="number" id="set-ta-formulator-rounds" class="settings-select" min="1" max="100" placeholder="10 (default)" /></div>
+              <div class="settings-row"><label class="settings-label">Max seconds</label><input type="number" id="set-ta-formulator-seconds" class="settings-select" min="60" max="86400" placeholder="1800 (default)" /></div>
               <div class="settings-row" style="align-items:flex-start;"><label class="settings-label" style="margin-top:6px;">System prompt</label><textarea id="set-ta-formulator-prompt" class="settings-select" rows="3" placeholder="Additional instructions (optional). The core task is fixed." style="flex:1;resize:vertical;font-family:inherit;"></textarea></div>
             </div>
           </div>
@@ -1530,6 +1531,7 @@
               <div class="settings-row"><label class="settings-label">Endpoint</label><span class="adm-model-logo" id="set-ta-coder-ep-logo" style="display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;flex-shrink:0;opacity:0.9;color:var(--fg);"></span><select id="set-ta-coder-ep" class="settings-select"></select></div>
               <div class="settings-row"><label class="settings-label">Model</label><span class="adm-model-logo" id="set-ta-coder-model-logo" style="display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;flex-shrink:0;opacity:0.9;color:var(--fg);"></span><select id="set-ta-coder-model" class="settings-select"></select></div>
               <div class="settings-row"><label class="settings-label">Max rounds</label><input type="number" id="set-ta-coder-rounds" class="settings-select" min="1" max="100" placeholder="25 (default)" /></div>
+              <div class="settings-row"><label class="settings-label">Max seconds</label><input type="number" id="set-ta-coder-seconds" class="settings-select" min="60" max="86400" placeholder="7200 (default)" /></div>
               <div class="settings-row"><label class="settings-label">Workspace</label><input type="text" id="set-ta-coder-workspace" class="settings-select" placeholder="/path/to/project" /></div>
               <div class="settings-row" id="set-ta-coder-workspace-hint-row" style="display:none;"><label class="settings-label"></label><div style="flex:1;font-size:11px;opacity:0.75;line-height:1.5;">Mounted workspace (ENV): <code id="set-ta-coder-workspace-env" style="font-size:11px;"></code> <button type="button" id="set-ta-coder-workspace-use" class="admin-btn-add" style="margin-left:6px;font-size:11px;padding:1px 8px;">Use</button></div></div>
               <div class="settings-row" style="align-items:flex-start;"><label class="settings-label" style="margin-top:6px;">System prompt</label><textarea id="set-ta-coder-prompt" class="settings-select" rows="3" placeholder="Additional instructions (optional)." style="flex:1;resize:vertical;font-family:inherit;"></textarea></div>
@@ -1549,6 +1551,8 @@
               <div class="settings-row"><label class="settings-label">Endpoint</label><span class="adm-model-logo" id="set-ta-reviewer-ep-logo" style="display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;flex-shrink:0;opacity:0.9;color:var(--fg);"></span><select id="set-ta-reviewer-ep" class="settings-select"></select></div>
               <div class="settings-row"><label class="settings-label">Model</label><span class="adm-model-logo" id="set-ta-reviewer-model-logo" style="display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;flex-shrink:0;opacity:0.9;color:var(--fg);"></span><select id="set-ta-reviewer-model" class="settings-select"></select></div>
               <div class="settings-row"><label class="settings-label">Max rounds</label><input type="number" id="set-ta-reviewer-rounds" class="settings-select" min="1" max="100" placeholder="15 (default)" /></div>
+              <div class="settings-row"><label class="settings-label">Max seconds</label><input type="number" id="set-ta-reviewer-seconds" class="settings-select" min="60" max="86400" placeholder="7200 (default)" /></div>
+              <div class="settings-row"><label class="settings-label"></label><div style="flex:1;font-size:11px;opacity:0.75;line-height:1.5;">Wall-clock ceiling for one run. A stage that goes completely silent is aborted much sooner (15 min) regardless — raising this only buys time for a stage that is still working, e.g. one waiting on a long test suite.</div></div>
               <div class="settings-row" style="align-items:flex-start;"><label class="settings-label" style="margin-top:6px;">System prompt</label><textarea id="set-ta-reviewer-prompt" class="settings-select" rows="3" placeholder="Additional instructions (optional)." style="flex:1;resize:vertical;font-family:inherit;"></textarea></div>
             </div>
           </div>
@@ -2216,6 +2220,13 @@
               <input id="adm-newUsername" type="text" placeholder="Username">
               <input id="adm-newPassword" type="password" placeholder="Password">
               <div class="admin-switch-inline" title="Grant full admin access"><label class="admin-switch"><input type="checkbox" id="adm-newIsAdmin"><span class="admin-slider"></span></label> Admin</div>
+            </div>
+            <div class="admin-toggle-row" style="margin-top:6px;">
+              <div>
+                <div class="admin-toggle-label">Share configuration</div>
+                <div class="admin-toggle-sub">Share existing AI connections and default settings with the new user</div>
+              </div>
+              <label class="admin-switch"><input type="checkbox" id="adm-newShareConfig"><span class="admin-slider"></span></label>
             </div>
             <div class="settings-row" style="margin-top:6px;">
               <button class="admin-btn-add" id="adm-addBtn">Add User</button>

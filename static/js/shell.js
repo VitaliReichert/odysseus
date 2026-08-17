@@ -19,15 +19,16 @@
 // the security note in routes/shell_routes.py for the same reasoning already
 // applied to /api/shell/exec and /api/shell/stream.
 //
-// NOTE ON "ROOT": the ticket asked for full root access. This panel does NOT
-// give root, and cannot on its own — docker/entrypoint.sh deliberately drops
-// to PUID/PGID (default 1000:1000) and the image ships no sudo, so `apt-get
-// install` fails with EPERM on the dpkg lock. Verified in-container. The UI
-// therefore says plainly what it is instead of implying a privilege it does
-// not have. Real root would be an infra change (running the container as
-// root, or adding sudo), which is out of scope for a GUI ticket and would
-// undo the deliberate privilege-drop that keeps bind-mounted host files from
-// becoming root-owned.
+// ROOT VIA SUDO: the container image installs the `sudo` package (Dockerfile)
+// and docker/entrypoint.sh writes /etc/sudoers.d/odysseus granting the
+// PUID user `NOPASSWD: ALL`, so this panel *is* root-capable — `sudo apt-get
+// update && sudo apt-get install -y <pkg>` really installs system packages.
+// The entrypoint still drops to PUID/PGID before starting the app, so files
+// created here stay owned by the host user and bind-mounted host trees remain
+// editable; root is opt-in per command via `sudo` instead of the whole app
+// running as root. Commands are spawned under bash (not /bin/sh, which is
+// dash on this Debian image) by `_create_shell` in routes/shell_routes.py, so
+// bash-only syntax ([[ ]], arrays, `source`, ${BASH_VERSION}) works.
 //
 // Admin-gated exactly like VS Code: the rail/sidebar entries ship hidden
 // (`shell-admin-entry`) and app.js reveals them only after
@@ -162,7 +163,7 @@ async function _runCommand(cmd) {
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
       signal: _abortController.signal,
-      body: JSON.stringify({ command: cmd, use_pty: true, timeout: 300 }),
+      body: JSON.stringify({ command: cmd, use_pty: true, timeout: 1800 }),
     });
 
     if (!res.ok) {
@@ -258,7 +259,7 @@ export function openPanel() {
         <span class="shell-cwd" id="shell-cwd-label" title="Working directory"></span>
         <button class="shell-btn" id="shell-clear-btn" title="Clear the output panel">Clear</button>
         <button class="shell-btn" id="shell-kill-btn" title="Cancel the running command" style="display:none">Cancel</button>
-        <span class="shell-warning" title="Runs as the Odysseus user (uid 1000) inside this container — full read/write/network access to everything that user owns, with no extra sandbox. This is NOT root: the container entrypoint drops privileges and ships no sudo, so &quot;apt-get install&quot; fails. Use &quot;pip install --user&quot; or &quot;npm install&quot; instead.">⚠ Unsandboxed — runs as odysseus (uid 1000), not root</span>
+        <span class="shell-warning" title="Runs as the Odysseus user (uid 1000) inside this container, with passwordless sudo — full read/write/network access and root via sudo, with no extra sandbox. Install system packages with &quot;sudo apt-get update &amp;&amp; sudo apt-get install -y &lt;pkg&gt;&quot;. System packages are lost when the container is recreated; they are not baked into the image.">⚠ Unsandboxed — runs as odysseus (uid 1000) with passwordless sudo</span>
       </div>
       <div class="shell-body">
         <div class="shell-output" id="shell-output"></div>
@@ -330,8 +331,8 @@ export function openPanel() {
   const cwdLabel = document.getElementById('shell-cwd-label');
   if (cwdLabel) cwdLabel.textContent = getWorkspace() || '~';
 
-  _appendLine('Interactive shell — runs inside this container as the "odysseus" user (uid 1000).', 'shell-line-meta');
-  _appendLine('Not root: the entrypoint drops privileges and there is no sudo, so "apt-get install" will fail. To add software use "pip install --user" or "npm install".', 'shell-line-meta');
+  _appendLine('Interactive bash — runs inside this container as the "odysseus" user (uid 1000).', 'shell-line-meta');
+  _appendLine('Passwordless sudo is available: use "sudo apt-get update && sudo apt-get install -y <pkg>" to add system packages. They live only in this container and are gone after a recreate; "pip install --user" and "npm install" still work as before.', 'shell-line-meta');
   input.focus();
 }
 

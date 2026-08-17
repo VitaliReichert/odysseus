@@ -24,15 +24,31 @@ const API_BASE = window.location.origin;
 const STATUSES = ['New', 'Ready', 'Working', 'Reviewable', 'Done'];
 const MODAL_ID = 'board-modal';
 const FS_CLASS = 'board-fullscreen';
+// Placeholder title "+ New ticket" creates the ticket with. A title still
+// equal to this counts as "not filled in" when the dialog closes.
+const NEW_TICKET_TITLE = 'Untitled';
 
 let _open = false;
 let _tickets = [];
 let _groups = [];        // ticket groups (projects) from the API
 let _groupFilter = null; // null = all, '' = ungrouped, otherwise a group name
 let _loading = false;
+// Archive view: replaces the five columns inside the same board window.
+let _archiveOpen = false;
+let _archived = [];      // archived tickets, most recently archived first
 let _dragId = null;
 let _detailId = null;
 let _composerStatus = null;
+let _creatingTicket = false; // guards "+ New ticket" against double clicks
+// Id of the ticket the CURRENT "+ New ticket" click created, while its dialog
+// is open. Only this ticket may be cleaned up when the dialog closes untouched
+// — an existing empty/"Untitled" ticket that is merely opened must never be
+// deleted. Cleared whenever the dialog opens for an existing ticket and on
+// every close path (see _handleCloseTicketModal).
+let _pendingNewTicketId = null;
+// The values "+ New ticket" created that ticket with (status/group/title), so
+// "still at its creation default" is compared against what was really written.
+let _pendingNewTicketDefaults = null;
 let _stylesInjected = false;
 let _aiPollTimer = null;
 let _detailSig = null;      // signature of the currently-rendered detail (skip no-op re-renders)
@@ -136,6 +152,47 @@ async function _deleteTicket(id) {
   if (!res.ok) throw new Error('HTTP ' + res.status);
 }
 
+async function _fetchArchived() {
+  try {
+    const res = await fetch(`${API_BASE}/api/tickets?archived=true`, { credentials: 'same-origin' });
+    if (!res.ok) { _archived = []; return null; }
+    const data = await res.json();
+    _archived = data.tickets || [];
+    return data;
+  } catch (e) {
+    console.error('Failed to fetch archived tickets:', e);
+    _archived = [];
+    return null;
+  }
+}
+
+async function _archiveTicket(id) {
+  const res = await fetch(`${API_BASE}/api/tickets/${id}/archive`, {
+    method: 'POST', credentials: 'same-origin',
+  });
+  if (!res.ok) throw new Error('Failed to archive ticket');
+  return await res.json();
+}
+
+async function _unarchiveTicket(id) {
+  const res = await fetch(`${API_BASE}/api/tickets/${id}/unarchive`, {
+    method: 'POST', credentials: 'same-origin',
+  });
+  if (!res.ok) throw new Error('Failed to restore ticket');
+  return await res.json();
+}
+
+async function _archiveDone(group) {
+  // group === undefined -> all groups; "" -> ungrouped only; name -> that group.
+  const body = (group === undefined || group === null) ? {} : { group };
+  const res = await fetch(`${API_BASE}/api/tickets/archive-done`, {
+    method: 'POST', credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  });
+  if (!res.ok) throw new Error('Failed to archive the Done column');
+  return await res.json();
+}
+
 async function _fetchDetail(id) {
   const res = await fetch(`${API_BASE}/api/tickets/${id}`, { credentials: 'same-origin' });
   if (!res.ok) throw new Error('Failed to load ticket (HTTP ' + res.status + ')');
@@ -197,10 +254,24 @@ async function _stopAI(id) {
   return data;
 }
 
-async function _fetchWorkspaceInfo() {
-  const res = await fetch(`${API_BASE}/api/tickets/groups/workspace`, { credentials: 'same-origin' });
+// Workspace info for the group dialogs. Without an argument it describes the
+// configured coder workspace; with one it validates that path as a group's own
+// workspace root and lists ITS subfolders.
+async function _fetchWorkspaceInfo(workspace) {
+  const qs = workspace ? `?workspace=${encodeURIComponent(workspace)}` : '';
+  const res = await fetch(`${API_BASE}/api/tickets/groups/workspace${qs}`, { credentials: 'same-origin' });
   if (!res.ok) throw new Error('HTTP ' + res.status);
   return await res.json();
+}
+
+async function _deleteGroup(groupId) {
+  const res = await fetch(`${API_BASE}/api/tickets/groups/${groupId}`, {
+    method: 'DELETE', credentials: 'same-origin',
+  });
+  let data = {};
+  try { data = await res.json(); } catch (e) { /* empty body */ }
+  if (!res.ok) throw new Error(data.detail || data.error || ('HTTP ' + res.status));
+  return data;
 }
 
 async function _createGroup(payload) {
@@ -268,9 +339,33 @@ function _injectStyles() {
   .board-column { flex: 1 1 0; min-width: 210px; max-width: 340px; display: flex; flex-direction: column; min-height: 0;
                   background: color-mix(in srgb, var(--fg) 3%, transparent); border: 1px solid var(--border); border-radius: 10px; }
   .board-column.drop-target { border-color: var(--accent, var(--red)); background: color-mix(in srgb, var(--accent, var(--red)) 8%, transparent); }
-  .board-column-head { display: flex; align-items: center; gap: 8px; padding: 9px 11px; border-bottom: 1px solid var(--border); }
-  .board-column-name { font-size: 11px; font-weight: 600; letter-spacing: 0.03em; text-transform: uppercase; opacity: 0.85; }
-  .board-column-count { font-size: 10px; padding: 1px 7px; border-radius: 12px; background: color-mix(in srgb, var(--fg) 10%, transparent); opacity: 0.8; }
+  /* One fixed header height for all five columns — the Done header carries the
+     "Archive all" button and must not grow taller than its neighbours. */
+  .board-column-head { display: flex; align-items: center; gap: 8px; min-height: 38px; box-sizing: border-box; padding: 0 11px;
+                       flex-shrink: 0; border-bottom: 1px solid var(--border);
+                       background: color-mix(in srgb, var(--fg) 4%, transparent); border-radius: 10px 10px 0 0; }
+  .board-column-name { font-size: 11px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; opacity: 0.9;
+                       white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .board-column-count { font-size: 10px; font-variant-numeric: tabular-nums; min-width: 20px; text-align: center;
+                        padding: 1px 7px; border-radius: 12px; background: color-mix(in srgb, var(--fg) 12%, transparent); opacity: 0.85; }
+  /* Per-status colour marker; the status name carries the meaning, the dot only
+     reinforces it (never colour alone). */
+  .board-column-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: color-mix(in srgb, var(--fg) 45%, transparent); }
+  .board-column-dot[data-status="Ready"] { background: var(--accent, #8b5cf6); }
+  .board-column-dot[data-status="Working"] { background: var(--warn, #f0ad4e); }
+  .board-column-dot[data-status="Reviewable"] { background: var(--red); }
+  .board-column-dot[data-status="Done"] { background: var(--green, #50fa7b); }
+  /* Empty column: a dashed drop zone, not a generic empty-state line. Never
+     intercepts pointer events — _dropIndex() measures .board-card only. */
+  .board-column-empty { margin: auto 0; padding: 14px 8px; border: 1px dashed color-mix(in srgb, var(--fg) 18%, transparent);
+                        border-radius: 8px; font-size: 11.5px; text-align: center; opacity: 0.5; pointer-events: none; }
+  /* Loading skeleton — same geometry as a real card, so the first paint of the
+     real board does not shift the layout. */
+  .board-skel-card { height: 54px; border-radius: 8px; border: 1px solid var(--border);
+                     background: color-mix(in srgb, var(--fg) 5%, transparent);
+                     animation: board-skel-pulse 1.4s ease-in-out infinite; }
+  @keyframes board-skel-pulse { 0%,100% { opacity: 0.45; } 50% { opacity: 0.85; } }
+  @media (prefers-reduced-motion: reduce) { .board-skel-card { animation: none; } }
   .board-column-body { flex: 1; overflow-y: auto; padding: 9px; display: flex; flex-direction: column; gap: 8px; min-height: 40px; }
   .board-card { border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; background: color-mix(in srgb, var(--fg) 2%, transparent);
                 cursor: grab; box-sizing: border-box; transition: border-color .12s; }
@@ -303,6 +398,30 @@ function _injectStyles() {
                   border: 1px solid color-mix(in srgb, var(--accent, #8b5cf6) 28%, transparent);
                   background: color-mix(in srgb, var(--accent, #8b5cf6) 6%, transparent); }
   .board-ai-box .board-card-meta { opacity: 0.75; }
+  /* One-line verdict of the last finished run — top of the detail dialog. */
+  .board-verdict { padding: 8px 10px; border-radius: 8px; display: flex; gap: 8px; align-items: center;
+                   flex-wrap: wrap; font-size: 12px; border: 1px solid color-mix(in srgb, var(--fg) 16%, transparent);
+                   background: color-mix(in srgb, var(--fg) 5%, transparent); }
+  .board-verdict-label { font-weight: 600; }
+  .board-verdict-text { flex: 1; min-width: 0; }
+  .board-verdict-meta { font-size: 10px; opacity: 0.55; }
+  .board-verdict--ok { color: var(--green, #50fa7b); border-color: color-mix(in srgb, var(--green, #50fa7b) 45%, transparent);
+                       background: color-mix(in srgb, var(--green, #50fa7b) 10%, transparent); }
+  .board-verdict--warn { color: var(--warn, #f0ad4e); border-color: color-mix(in srgb, var(--warn, #f0ad4e) 45%, transparent);
+                         background: color-mix(in srgb, var(--warn, #f0ad4e) 10%, transparent); }
+  .board-verdict--bad { color: var(--red); border-color: color-mix(in srgb, var(--red) 45%, transparent);
+                        background: color-mix(in srgb, var(--red) 10%, transparent); }
+  .board-verdict--neutral { color: var(--fg); border-color: color-mix(in srgb, var(--fg) 22%, transparent);
+                            background: color-mix(in srgb, var(--fg) 6%, transparent); }
+  /* Same verdict, compact, on the board card. */
+  .board-chip.verdict-ok { color: var(--green, #50fa7b); border-color: color-mix(in srgb, var(--green, #50fa7b) 45%, transparent);
+                           background: color-mix(in srgb, var(--green, #50fa7b) 12%, transparent); }
+  .board-chip.verdict-warn { color: var(--warn, #f0ad4e); border-color: color-mix(in srgb, var(--warn, #f0ad4e) 45%, transparent);
+                             background: color-mix(in srgb, var(--warn, #f0ad4e) 12%, transparent); }
+  .board-chip.verdict-bad { color: var(--red); border-color: color-mix(in srgb, var(--red) 45%, transparent);
+                            background: color-mix(in srgb, var(--red) 12%, transparent); }
+  .board-chip.verdict-neutral { color: var(--fg); border-color: color-mix(in srgb, var(--fg) 22%, transparent);
+                                background: color-mix(in srgb, var(--fg) 8%, transparent); }
   /* Live activity of the running stage — the ticket's window into the agent. */
   .board-ai-live { margin-top: 6px; padding: 8px 10px; border-radius: 8px; font-size: 11px;
                    border: 1px solid color-mix(in srgb, var(--accent, #8b5cf6) 22%, transparent);
@@ -335,6 +454,31 @@ function _injectStyles() {
   .board-btn:hover { border-color: color-mix(in srgb, var(--fg) 32%, transparent); }
   .board-btn.primary { color: var(--red); background: color-mix(in srgb, var(--red) 8%, transparent); border-color: color-mix(in srgb, var(--red) 30%, transparent); }
   .board-btn.primary:hover { background: color-mix(in srgb, var(--red) 14%, var(--panel)); border-color: var(--red); }
+  /* Toolbar toggle in its "archive is open" state — same visual language as the
+     other active tool buttons, so the current view is always readable. */
+  .board-btn.active { color: var(--red); border-color: color-mix(in srgb, var(--red) 45%, transparent);
+                      background: color-mix(in srgb, var(--red) 12%, transparent); }
+  .board-btn:focus-visible { outline: 2px solid var(--red); outline-offset: 2px; }
+  /* Archive view — shares the toolbar's capped, centered content width so it
+     lines up with the columns it replaces. */
+  .board-archive { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 2px 2px;
+                   width: 100%; max-width: min(1400px, 94vw); margin-left: auto; margin-right: auto; box-sizing: border-box; }
+  .board-archive[hidden] { display: none; }
+  .board-archive-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; padding: 2px 2px 10px; }
+  .board-archive-heading { margin: 0; font-size: 13px; font-weight: 600; letter-spacing: 0.02em; }
+  .board-archive-hint { font-size: 11px; opacity: 0.55; }
+  .board-archive-list { display: flex; flex-direction: column; gap: 8px; }
+  .board-archive-row { display: flex; align-items: center; gap: 8px; padding: 10px 12px; min-height: 44px;
+                       border: 1px solid var(--border); border-radius: 8px; cursor: pointer; box-sizing: border-box;
+                       background: color-mix(in srgb, var(--fg) 3%, transparent); transition: border-color .12s, background .12s; }
+  .board-archive-row:hover { border-color: color-mix(in srgb, var(--fg) 32%, transparent);
+                             background: color-mix(in srgb, var(--fg) 6%, transparent); }
+  .board-archive-row:focus-visible { outline: 2px solid var(--red); outline-offset: 2px; }
+  .board-archive-title { font-size: 13px; line-height: 1.35; word-break: break-word; flex: 1; min-width: 0; }
+  .board-archive-col { font-size: 10px; padding: 1px 7px; border-radius: 12px; opacity: 0.8; white-space: nowrap;
+                       background: color-mix(in srgb, var(--fg) 10%, transparent); }
+  .board-archive-restore { flex-shrink: 0; }
+  .board-column-head .board-archive-all { margin-left: auto; height: 24px; padding: 0 8px; font-size: 10.5px; line-height: 1; border-radius: 6px; }
   .board-icon-btn { background: var(--bg); color: var(--fg); border: 1px solid var(--fg); width: 24px; height: 24px; border-radius: 4px;
                     cursor: pointer; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
   .board-icon-btn:hover { background: var(--fg); color: var(--bg); }
@@ -469,17 +613,24 @@ function _injectStyles() {
   .board-folder-chip.used { opacity: 0.45; }
   .board-folder-chip.selected { border-color: var(--accent, #8b5cf6); color: var(--accent, #8b5cf6);
                                 background: color-mix(in srgb, var(--accent, #8b5cf6) 10%, transparent); }
-  /* "Groups" toolbar menu — pick a group to manage its default skills */
-  .board-groups-menu { position: fixed; z-index: 10000; min-width: 210px; max-width: 320px;
-                       max-height: 300px; overflow-y: auto; padding: 5px;
+  /* "Groups" toolbar menu — every group with its workspace, plus new/manage */
+  .board-groups-menu { position: fixed; z-index: 10000; min-width: 260px; max-width: 380px;
+                       max-height: 360px; overflow-y: auto; padding: 5px;
                        background: var(--bg-elev, var(--bg)); color: var(--fg);
                        border: 1px solid color-mix(in srgb, var(--fg) 18%, transparent);
                        border-radius: 8px; box-shadow: 0 10px 28px rgba(0,0,0,.32); }
-  .board-groups-opt { display: flex; align-items: center; gap: 8px; padding: 6px 8px;
-                      border-radius: 6px; cursor: pointer; font-size: 12.5px; }
+  /* 44px min-height: these rows are the primary touch targets of the menu. */
+  .board-groups-opt { display: flex; align-items: center; gap: 8px; padding: 8px;
+                      border-radius: 6px; cursor: pointer; font-size: 12.5px; min-height: 40px; }
   .board-groups-opt:hover { background: color-mix(in srgb, var(--fg) 10%, transparent); }
+  .board-groups-opt:focus-visible { outline: 2px solid var(--accent, #8b5cf6); outline-offset: -2px; }
   .board-groups-opt .board-chip-group { margin: 0; }
   .board-groups-count { margin-left: auto; font-size: 11px; opacity: 0.6; white-space: nowrap; }
+  /* The workspace line under each group — the whole point of the menu, so it
+     is always visible instead of hiding in a tooltip. */
+  .board-groups-ws { padding: 0 8px 8px 8px; font-size: 10.5px; opacity: 0.62; line-height: 1.4;
+                     font-family: ui-monospace, SFMono-Regular, Menlo, monospace; word-break: break-all; }
+  .board-groups-sep { height: 1px; margin: 5px 2px; background: color-mix(in srgb, var(--fg) 14%, transparent); }
   .board-groups-empty { padding: 8px; font-size: 12px; opacity: 0.55; line-height: 1.45; }
   /* Group-skills window. Sized to actually show the catalog (the 440px "New
      group" box was too cramped to read a skill name plus its hint), and it
@@ -490,6 +641,37 @@ function _injectStyles() {
   .board-gskills-chips { display: flex; flex-wrap: wrap; gap: 6px; max-height: 92px; overflow-y: auto; }
   .board-gskills-field { flex: 1; min-height: 0; }
   .board-gskills-picker { flex: 1; min-height: 0; display: flex; }
+
+  /* Group manager window: the full list of groups on the left, the selected
+     group's workspace + skills on the right. Dense two-pane layout — this is
+     an operator tool, not a marketing page, so 8-16px spacing throughout. */
+  .board-gmgr-content { width: min(880px, 96vw); height: min(600px, 86vh);
+                        display: flex; flex-direction: column; }
+  .board-gmgr-body { flex: 1; min-height: 0; display: flex; gap: 12px; padding: 4px 2px; }
+  .board-gmgr-list { width: 240px; flex: none; display: flex; flex-direction: column; gap: 8px; min-height: 0; }
+  .board-gmgr-items { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 4px;
+                      border: 1px solid var(--border, #ffffff26); border-radius: 8px; padding: 6px; }
+  .board-gmgr-item { display: flex; align-items: center; gap: 8px; padding: 8px; border-radius: 6px;
+                     cursor: pointer; border: 1px solid transparent; min-height: 44px; }
+  .board-gmgr-item:hover { background: color-mix(in srgb, var(--fg) 8%, transparent); }
+  .board-gmgr-item:focus-visible { outline: 2px solid var(--accent, #8b5cf6); outline-offset: -2px; }
+  .board-gmgr-item.selected { background: color-mix(in srgb, var(--accent, #8b5cf6) 16%, transparent);
+                              border-color: color-mix(in srgb, var(--accent, #8b5cf6) 55%, transparent); }
+  .board-gmgr-item .board-chip-group { margin: 0; }
+  .board-gmgr-meta { margin-left: auto; font-size: 11px; opacity: 0.65; white-space: nowrap; }
+  .board-gmgr-empty { padding: 10px; font-size: 12px; opacity: 0.55; line-height: 1.5; }
+  .board-gmgr-detail { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 12px;
+                       overflow-y: auto; padding-right: 2px; }
+  .board-gmgr-detail .board-field { gap: 5px; }
+  .board-gmgr-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .board-gmgr-ws-state { font-size: 11px; line-height: 1.45; word-break: break-all; }
+  .board-gmgr-ws-state.ok { color: var(--green, #10b981); }
+  .board-gmgr-ws-state.bad { color: var(--red, #ef4444); }
+  .board-gmgr-path { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px;
+                     opacity: 0.8; word-break: break-all; }
+  .board-gmgr-placeholder { margin: auto; text-align: center; font-size: 13px; opacity: 0.5;
+                            line-height: 1.6; padding: 24px; }
+  .board-gmgr-danger { color: var(--red, #ef4444); border-color: color-mix(in srgb, var(--red, #ef4444) 45%, transparent); }
   `;
   const style = document.createElement('style');
   style.id = 'board-styles';
@@ -551,9 +733,12 @@ export function openPanel() {
         <select class="board-select" id="board-group-filter" title="Filter by group"
                 style="width:auto;min-width:130px;font-size:12px;padding:5px 8px;"></select>
         <button class="board-btn" id="board-groups-btn"
-                title="Group defaults — pick a group to manage the skills all its tickets inherit">🧠 Groups</button>
+                title="Groups — each group's workspace, folder and default skills">🗂 Groups</button>
+        <button class="board-btn" id="board-archive-btn" aria-expanded="false"
+                title="Archive — tickets moved out of the board">🗄 Archive</button>
       </div>
       <div class="board-columns" id="board-columns"></div>
+      <div class="board-archive" id="board-archive" hidden></div>
     </div>`;
   document.body.appendChild(modal);
 
@@ -573,14 +758,18 @@ export function openPanel() {
   });
 
   document.getElementById('board-close-btn').addEventListener('click', () => closePanel());
-  document.getElementById('board-new-btn').addEventListener('click', () => _openComposer('New'));
+  document.getElementById('board-new-btn').addEventListener('click', () => _createAndOpenTicket('New'));
   document.getElementById('board-group-filter').addEventListener('change', (e) => {
     const v = e.target.value;
     _groupFilter = v === '__all__' ? null : v;
-    _renderBoard();
+    // The archive honours the same group filter, so re-render whichever view
+    // is on screen (the columns are hidden while the archive is open).
+    if (_archiveOpen) _renderArchive();
+    else _renderBoard();
   });
   const groupsBtn = document.getElementById('board-groups-btn');
   groupsBtn.addEventListener('click', () => _toggleGroupsMenu(groupsBtn));
+  document.getElementById('board-archive-btn').addEventListener('click', () => { _toggleArchive(); });
   // Double-click the header (title bar) to toggle fullscreen — a familiar
   // desktop gesture and the discoverable counterpart to the top-edge drag.
   header.addEventListener('dblclick', (e) => {
@@ -605,13 +794,16 @@ export function closePanel(direction) {
 
 function _forceClose() {
   _open = false;
-  _detailId = null;
+  _archiveOpen = false;   // a reopened board always starts on the columns
   if (_livePollTimer) { clearTimeout(_livePollTimer); _livePollTimer = null; }
   document.removeEventListener('keydown', _onKeydown);
   document.getElementById('tool-board-btn')?.classList.remove('active');
   document.getElementById('rail-board')?.classList.remove('active');
   _closeGroupsMenu();   // lives on <body>, so it would outlive the board window
-  _closeDetail();
+  // Closing the whole board window dismisses the detail dialog too, so it goes
+  // through the same routine (and never leaves a stale placeholder marker).
+  _handleCloseTicketModal();
+  _detailId = null;
   const m = document.getElementById(MODAL_ID);
   if (m) m.remove();
   try { if (Modals.unregister) Modals.unregister(MODAL_ID); } catch (_) {}
@@ -689,7 +881,7 @@ function _onKeydown(e) {
       _exitFullscreenEl(dm, dm.querySelector('.modal-content'), null, null);
       return;
     }
-    _closeDetail();
+    _handleCloseTicketModal();
     return;
   }
   if (document.getElementById('board-composer-active')) { _cancelComposer(); return; }
@@ -723,9 +915,29 @@ async function refresh() {
 
 function _renderLoading() {
   const cols = document.getElementById('board-columns');
-  // Not a morph target: the placeholder has nothing in common with the column
-  // markup that replaces it, so the first real render starts from scratch.
-  if (cols) _renderInto(cols, '<div class="board-empty" style="margin:auto">Loading…</div>');
+  if (!cols) return;
+  // A skeleton of the real layout, not a centered line of text: the five
+  // columns render at their final size and position, so nothing jumps when the
+  // cards arrive (no layout shift). It is explicitly NOT a morph target —
+  // _renderBoard() drops it via the data-board-placeholder flag below before
+  // the first real paint, so no placeholder text node can survive into a column.
+  let html = '';
+  for (const status of STATUSES) {
+    let skel = '';
+    for (let i = 0; i < 3; i++) skel += '<div class="board-skel-card"></div>';
+    html += `
+      <div class="board-column" data-status="${status}">
+        <div class="board-column-head">
+          <span class="board-column-dot" data-status="${status}"></span>
+          <span class="board-column-name">${_esc(status)}</span>
+          <span class="board-column-count">–</span>
+        </div>
+        <div class="board-column-body" data-status="${status}">${skel}</div>
+      </div>`;
+  }
+  _renderInto(cols, html);
+  cols.setAttribute('aria-busy', 'true');
+  cols.dataset.boardPlaceholder = '1';
 }
 
 // The group filter select lives in the (static) toolbar; its options follow
@@ -1025,12 +1237,21 @@ function _renderBoard() {
     const list = byStatus[status];
     let cards = '';
     for (const t of list) cards += _cardHtml(t);
-    if (!cards) cards = '<div class="board-empty">No tickets</div>';
+    if (!cards) cards = '<div class="board-column-empty">No tickets</div>';
+    // Bulk archive lives on Done only — the one column that fills up with
+    // finished work. Hidden while the column is empty so it never invites a
+    // no-op confirm dialog.
+    const archiveAll = (status === 'Done' && list.length)
+      ? '<button class="board-btn board-archive-all" data-status="Done"'
+        + ' title="Move all Done tickets into the archive">🗄 Archive all</button>'
+      : '';
     html += `
       <div class="board-column" data-status="${status}">
         <div class="board-column-head">
+          <span class="board-column-dot" data-status="${status}"></span>
           <span class="board-column-name">${_esc(status)}</span>
           <span class="board-column-count">${list.length}</span>
+          ${archiveAll}
         </div>
         <div class="board-column-body" data-status="${status}">${cards}</div>
         <div class="board-column-add" data-status="${status}">
@@ -1045,6 +1266,14 @@ function _renderBoard() {
   // column's scroll offset, which is restored here for the same reason.
   const tops = new Map();
   cols.querySelectorAll('.board-column-body').forEach(b => tops.set(b.dataset.status, b.scrollTop));
+  // Drop the loading skeleton before the first real paint. _morphInto() only
+  // takes its first-paint path when the container is empty, and morphing
+  // against the placeholder would leave its nodes behind inside column 1.
+  if (cols.dataset.boardPlaceholder) {
+    delete cols.dataset.boardPlaceholder;
+    cols.removeAttribute('aria-busy');
+    cols.replaceChildren();     // forces _morphInto down its _renderInto first-paint path
+  }
   _morphInto(cols, html);
   cols.querySelectorAll('.board-column-body').forEach(b => {
     const top = tops.get(b.dataset.status);
@@ -1103,6 +1332,10 @@ function _detailSignature(t) {
     n: comments.length, lc: last ? (last.id || last.created_at || '') : '',
     at: attachments.length, atl: attachments.length ? attachments[attachments.length - 1].id : '',
     ps: ps ? [ps.status || '', ps.stage || ''] : null,
+    // Verdict banner. Its result/timestamp are the only thing that changes when
+    // a run ends while the dialog is open — without it the banner would only
+    // appear after closing and reopening the ticket.
+    oc: ps && ps.outcome ? [ps.outcome.result || '', ps.outcome.at || ''] : null,
     // The live panel changes every couple of seconds while a stage runs, and
     // none of it shows up in the fields above — without this the detail view
     // short-circuits its repaint and the "live" progress never moves.
@@ -1116,6 +1349,8 @@ function _detailSignature(t) {
          (t.children || []).map(c => c.id + (c.status || '')).join(',')],
     // Queue badge — its position moves while the dialog stays open.
     qu: [!!t.queued, t.queue_position || 0, t.queue_length || 0],
+    // Archive state — swaps the "🗄 Archive" / "↩ Restore from archive" button.
+    ar: !!t.archived,
   });
 }
 
@@ -1130,6 +1365,41 @@ function _isAiRunning(t) {
   // 'queued' counts as running: the stage task starts moments later and the
   // detail poll / stop button must already work in that window.
   return !!(ps && (ps.status === 'running' || ps.status === 'queued'));
+}
+
+// Label + colour class for pipeline_state.outcome — the one-line verdict the
+// pipeline writes whenever a run ends. Pure; null when there is no outcome.
+function _outcomeMeta(outcome) {
+  if (!outcome || typeof outcome !== 'object') return null;
+  const result = String(outcome.result || '');
+  switch (result) {
+    case 'pass':       return { label: '✅ Passed', cls: 'ok' };
+    case 'changes':    return { label: '🔁 Changes needed', cls: 'warn' };
+    case 'fail':       return { label: '❌ Failed', cls: 'bad' };
+    case 'respec':     return { label: '📝 Spec unusable', cls: 'warn' };
+    case 'incomplete': return { label: '⚠️ Incomplete', cls: 'warn' };
+    case 'unreviewed': return { label: '➡️ Done (not reviewed)', cls: 'neutral' };
+    case 'stopped':    return { label: '⏹ Stopped', cls: 'neutral' };
+    case 'error':      return { label: '⚠️ Error', cls: 'bad' };
+    default:           return { label: '✦ ' + result, cls: 'neutral' };
+  }
+}
+
+// The verdict banner for the detail dialog. Empty while the pipeline runs (the
+// live block says what is happening) or when no run has finished yet.
+// data-id="verdict" is mandatory: the dialog morph matches direct children of
+// .board-detail-body by key.
+function _verdictBannerHtml(t) {
+  if (_isAiRunning(t)) return '';
+  const ps = _pipelineState(t);
+  const oc = ps && ps.outcome;
+  const meta = _outcomeMeta(oc);
+  if (!meta) return '';
+  return `<div class="board-verdict board-verdict--${_esc(meta.cls)}" id="bd-verdict" data-id="verdict">`
+    + `<span class="board-verdict-label">${_esc(meta.label)}</span>`
+    + `<span class="board-verdict-text">${_esc(oc.summary || '')}</span>`
+    + `<span class="board-verdict-meta">by ${_esc(oc.by || 'System')} · ${_esc(_timeAgo(oc.at))}</span>`
+    + `</div>`;
 }
 
 // Colored group (project) chip. The hex + "26"/"59" alpha suffixes give a
@@ -1170,11 +1440,18 @@ function _cardHtml(t) {
   const aiPill = running
     ? `<span class="board-ai-pill" title="AI pipeline running${live && live.tool ? ' — ' + String(live.tool) : ''}"><span class="board-ai-dot"></span>✦ ${_esc(ps.stage || 'AI')}${_esc(step)}</span>`
     : '';
+  // Verdict of the last finished run — label only so the card stays compact;
+  // the full one-line summary is the tooltip. Never while a run is going on.
+  const oc = !running && ps ? ps.outcome : null;
+  const ocMeta = _outcomeMeta(oc);
+  const verdictChip = ocMeta
+    ? `<span class="board-chip verdict-${_esc(ocMeta.cls)}" title="${_esc(oc.summary || '')}">${_esc(ocMeta.label)}</span>`
+    : '';
   return `
     <div class="board-card${running ? ' board-ai-running' : ''}" draggable="true" data-id="${_esc(t.id)}">
       <div class="board-card-title">${_esc(t.title || 'Untitled')}</div>
       ${desc}
-      <div class="board-card-foot">${grp}${prio}${assignee}${comments}${_queueBadgeHtml(t)}${aiPill}${src}</div>
+      <div class="board-card-foot">${grp}${prio}${assignee}${comments}${_queueBadgeHtml(t)}${aiPill}${verdictChip}${src}</div>
     </div>`;
 }
 
@@ -1219,6 +1496,113 @@ function _bindBoardEvents() {
 
   cols.querySelectorAll('.board-add-btn').forEach(btn => {
     _on(btn, 'click', () => _openComposer(btn.dataset.status));
+  });
+
+  cols.querySelectorAll('.board-archive-all').forEach(btn => {
+    _on(btn, 'click', async (e) => {
+      e.stopPropagation();
+      if (!confirm('Move all tickets from Done into the archive?')) return;
+      try {
+        await _archiveDone(_groupFilter === null ? undefined : _groupFilter);
+      } catch (err) {
+        _toast('Failed to archive the Done column');
+        return;
+      }
+      await _fetchTickets();
+      if (!document.getElementById(MODAL_ID)) return;
+      _renderBoard();
+      if (_archiveOpen) { await _fetchArchived(); _renderArchive(); }
+    });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Archive view (same window, replaces the five columns)
+// ---------------------------------------------------------------------------
+
+async function _toggleArchive(force) {
+  const btn = document.getElementById('board-archive-btn');
+  const cols = document.getElementById('board-columns');
+  const box = document.getElementById('board-archive');
+  if (!btn || !cols || !box) return;
+  const next = (force === undefined) ? !_archiveOpen : !!force;
+  _archiveOpen = next;
+  btn.setAttribute('aria-expanded', next ? 'true' : 'false');
+  btn.classList.toggle('active', next);
+  if (next) {
+    cols.style.display = 'none';
+    box.hidden = false;
+    _renderInto(box, '<div class="board-empty">Loading…</div>');
+    await _fetchArchived();
+    if (!_archiveOpen) return;   // toggled back off while the request was in flight
+    _renderArchive();
+  } else {
+    box.hidden = true;
+    _renderInto(box, '');
+    cols.style.display = '';
+    _renderBoard();
+  }
+}
+
+function _renderArchive() {
+  const box = document.getElementById('board-archive');
+  if (!box) return;
+  const list = (_archived || []).filter(_matchesGroupFilter);
+  let rows = '';
+  for (const t of list) {
+    rows += `
+      <div class="board-archive-row" data-id="${_esc(t.id)}" tabindex="0" role="button">
+        <span class="board-archive-title">${_esc(t.title || '(untitled)')}</span>
+        ${_groupChipHtml(t.group)}
+        <span class="board-archive-col">${_esc(t.status || '')}</span>
+        <button class="board-btn board-archive-restore" data-id="${_esc(t.id)}"
+                title="Move this ticket back into its column">↩ Restore</button>
+      </div>`;
+  }
+  if (!rows) rows = '<div class="board-empty">The archive is empty</div>';
+  _renderInto(box, `
+    <div class="board-archive-head">
+      <h5 class="board-archive-heading">Archive (${list.length})</h5>
+      <span class="board-archive-hint">Archived tickets keep all their data — restore puts them back into their column.</span>
+    </div>
+    <div class="board-archive-list">${rows}</div>`);
+  _bindArchiveEvents();
+}
+
+async function _restoreFromArchive(id) {
+  try {
+    await _unarchiveTicket(id);
+  } catch (e) {
+    _toast('Failed to restore');
+    return;
+  }
+  await _fetchArchived();
+  await _fetchTickets();
+  if (!document.getElementById(MODAL_ID)) return;
+  _renderArchive();
+  _renderBoard();
+}
+
+function _bindArchiveEvents() {
+  const box = document.getElementById('board-archive');
+  if (!box) return;
+  box.querySelectorAll('.board-archive-row').forEach(row => {
+    _on(row, 'click', (e) => {
+      if (e.target.closest('.board-archive-restore')) return;
+      _openDetail(row.dataset.id);
+    });
+    _on(row, 'keydown', (e) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      if (e.target.closest('.board-archive-restore')) return;
+      e.preventDefault();
+      _openDetail(row.dataset.id);
+    });
+  });
+  box.querySelectorAll('.board-archive-restore').forEach(btn => {
+    _on(btn, 'click', async (e) => {
+      e.stopPropagation();
+      await _restoreFromArchive(btn.dataset.id);
+    });
   });
 }
 
@@ -1322,11 +1706,61 @@ async function _submitNewTicket(status, title) {
   }
 }
 
+// "+ New ticket" on the toolbar: create the ticket straight away and open the
+// SAME full detail dialog an existing card opens, instead of the small inline
+// composer. The placeholder title is edited in the dialog like any other field.
+async function _createAndOpenTicket(status) {
+  if (!status || !STATUSES.includes(status)) status = 'New';
+  if (_creatingTicket) return;
+  _creatingTicket = true;
+  const btn = document.getElementById('board-new-btn');
+  if (btn) btn.disabled = true;
+  try {
+    // With an active group filter the ticket lands in that group — otherwise it
+    // would be invisible on the filtered board the moment it is created.
+    const group = _groupFilter || null;
+    const created = await _createTicket(group
+      ? { title: NEW_TICKET_TITLE, status, group }
+      : { title: NEW_TICKET_TITLE, status });
+    // Only push once the POST actually succeeded — a failure must not leave a
+    // phantom card behind.
+    _tickets.push(created);
+    _renderBoard();
+    await _openDetail(created.id);
+    // Remember it AFTER _openDetail: opening the dialog for a ticket clears the
+    // pending marker (that path is the "clicked an existing card" case).
+    _pendingNewTicketId = created.id;
+    _pendingNewTicketDefaults = {
+      title: NEW_TICKET_TITLE,
+      status: created.status || status,
+      group: created.group || group || '',
+    };
+    // Select the placeholder so typing replaces it immediately.
+    const modal = document.getElementById('board-detail-modal');
+    const titleEl = modal ? modal.querySelector('#bd-title') : null;
+    if (titleEl) {
+      titleEl.focus();
+      if (typeof titleEl.select === 'function') titleEl.select();
+    }
+  } catch (e) {
+    _toast('Failed to create ticket');
+  } finally {
+    _creatingTicket = false;
+    if (btn) btn.disabled = false;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Detail dialog (edit + comments + history)
 // ---------------------------------------------------------------------------
 
 async function _openDetail(id) {
+  // Opening the dialog for a ticket clears the placeholder marker: by default
+  // this is the "clicked an existing card" path, and an existing ticket must
+  // never be cleaned up. _createAndOpenTicket() re-arms the marker right after
+  // this call returns, for the one ticket it just created.
+  _pendingNewTicketId = null;
+  _pendingNewTicketDefaults = null;
   _detailId = id;
   let data;
   try {
@@ -1354,9 +1788,9 @@ async function _openDetail(id) {
     document.body.appendChild(errModal);
     let downOnErrBackdrop = false;
     errModal.addEventListener('mousedown', (e) => { downOnErrBackdrop = (e.target === errModal); });
-    errModal.addEventListener('click', (e) => { if (e.target === errModal && downOnErrBackdrop) _closeDetail(); });
+    errModal.addEventListener('click', (e) => { if (e.target === errModal && downOnErrBackdrop) _handleCloseTicketModal(); });
     const errClose = errModal.querySelector('#board-detail-close');
-    if (errClose) errClose.addEventListener('click', () => _closeDetail());
+    if (errClose) errClose.addEventListener('click', () => _handleCloseTicketModal());
     return;
   }
   if (_detailId !== id) return;
@@ -1377,7 +1811,7 @@ async function _openDetail(id) {
   // the modal (common ancestor of down+up) and must not close the dialog.
   let downOnBackdrop = false;
   modal.addEventListener('mousedown', (e) => { downOnBackdrop = (e.target === modal); });
-  modal.addEventListener('click', (e) => { if (e.target === modal && downOnBackdrop) _closeDetail(); });
+  modal.addEventListener('click', (e) => { if (e.target === modal && downOnBackdrop) _handleCloseTicketModal(); });
   _bindDetailEvents(modal, data);
   // Open on the newest output, same as a live re-render leaves it.
   modal.querySelectorAll('[data-live-scroll]').forEach(el => { el.scrollTop = el.scrollHeight; });
@@ -1390,6 +1824,145 @@ function _closeDetail() {
   _detailSig = null;
   _detailData = null;
   if (_aiPollTimer) { clearTimeout(_aiPollTimer); _aiPollTimer = null; }
+}
+
+// ---------------------------------------------------------------------------
+// Empty-placeholder cleanup
+// ---------------------------------------------------------------------------
+
+/**
+ * True only when `ticket` is still exactly the placeholder "+ New ticket"
+ * created — i.e. the user never put anything into it. Pure: no DOM, no I/O.
+ *
+ * `defaults` (optional) carries the values the create handler actually wrote
+ * (title/status/group), so "still in the column it was created in" is checked
+ * against the real creation column rather than a hardcoded one.
+ */
+function isEmptyPlaceholderTicket(ticket, defaults) {
+  if (!ticket) return false;
+  const d = defaults || {};
+  const str = (v) => (v == null ? '' : String(v).trim());
+  const emptyList = (v) => !Array.isArray(v) || v.length === 0;
+
+  // Title: missing, blank, or still the creation placeholder.
+  const title = str(ticket.title);
+  const defTitle = str(d.title || NEW_TICKET_TITLE);
+  if (title !== '' && title.toLowerCase() !== defTitle.toLowerCase()) return false;
+
+  // Description / body.
+  if (str(ticket.description) !== '') return false;
+  if (str(ticket.body) !== '') return false;
+
+  // No comments (the detail payload carries the list; the board list payload
+  // only carries the count — accept either).
+  if (!emptyList(ticket.comments)) return false;
+  if (Number(ticket.comment_count || 0) > 0) return false;
+
+  // Every other user-editable field still at its creation default.
+  if (str(ticket.assignee) !== '') return false;
+  if (str(ticket.priority) !== '') return false;
+  if (!emptyList(ticket.labels)) return false;
+  if (!emptyList(ticket.skills)) return false;
+  if (!emptyList(ticket.attachments)) return false;
+  if (str(ticket.due_date) !== '') return false;
+
+  // Group: unchanged from whatever the create handler put it in.
+  if (str(ticket.group).toLowerCase() !== str(d.group).toLowerCase()) return false;
+
+  // Still in the column it was created in.
+  const defStatus = str(d.status || 'New');
+  if (str(ticket.status) !== defStatus) return false;
+
+  // Never touch a ticket the AI pipeline has taken over.
+  if (ticket.pipeline_state) return false;
+
+  return true;
+}
+
+/**
+ * The open ticket's LATEST state: the last loaded payload overlaid with the
+ * live values of the dialog's inputs, so edits the user typed but never
+ * flushed with Save still count as "filled in".
+ */
+function _currentDetailTicket() {
+  const base = _detailData ? { ..._detailData } : null;
+  if (!base) return null;
+  const modal = document.getElementById('board-detail-modal');
+  if (!modal) return base;
+  const val = (sel) => {
+    const el = modal.querySelector(sel);
+    return el ? el.value : undefined;
+  };
+  const titleV = val('#bd-title');
+  if (titleV !== undefined) base.title = titleV;
+  const descV = val('#bd-description');
+  if (descV !== undefined) base.description = descV;
+  const assigneeV = val('#bd-assignee');
+  if (assigneeV !== undefined) base.assignee = assigneeV;
+  const prioV = val('#bd-priority');
+  if (prioV !== undefined) base.priority = prioV;
+  const statusV = val('#bd-status');
+  if (statusV !== undefined) base.status = statusV;
+  const groupV = val('#bd-group');
+  // "__new__" is the "+ New group…" sentinel, not a real group.
+  if (groupV !== undefined && groupV !== '__new__') base.group = groupV;
+  // An unsent draft in the comment box counts as content too.
+  const commentDraft = val('#bd-comment-input');
+  if (commentDraft !== undefined && String(commentDraft).trim() !== '') {
+    base.comments = [...(base.comments || []), { id: '__draft__', body: commentDraft }];
+  }
+  return base;
+}
+
+/**
+ * The single close routine for the ticket detail dialog. Every dismissal path
+ * (X button, Escape, backdrop click) goes through here.
+ *
+ * If the open ticket is the one this "+ New ticket" click created and it is
+ * still an untouched placeholder, it is deleted through the same
+ * delete-ticket path the normal Delete button uses, so board, backend and
+ * client state stay consistent. Any failure is logged and swallowed: the
+ * dialog always closes and no error dialog is shown.
+ */
+async function _handleCloseTicketModal() {
+  const pendingId = _pendingNewTicketId;
+  const ticket = pendingId && _detailId === pendingId ? _currentDetailTicket() : null;
+  const defaults = _pendingNewTicketDefaults;
+  // Cleared up front: the dialog closes in all cases, and nothing may leave a
+  // stale marker behind that could delete an unrelated ticket later.
+  _pendingNewTicketId = null;
+  _pendingNewTicketDefaults = null;
+  _closeDetail();
+  if (!ticket) return;
+  if (!isEmptyPlaceholderTicket(ticket, defaults)) {
+    // Kept: the user DID fill something in. Flush those still-unsaved field
+    // values so the card carries them — scoped to the just-created ticket, so
+    // the normal Save path for every existing ticket is untouched.
+    try {
+      await _updateTicket(pendingId, {
+        title: String(ticket.title || '').trim() || NEW_TICKET_TITLE,
+        description: ticket.description || '',
+        priority: ticket.priority || null,
+        assignee: String(ticket.assignee || '').trim() || null,
+        group: ticket.group || '',
+      });
+      await _fetchTickets();
+      if (document.getElementById(MODAL_ID)) _renderBoard();
+    } catch (err) {
+      console.error('Failed to persist new ticket on close:', err);
+    }
+    return;
+  }
+  try {
+    await _deleteTicket(pendingId);
+    // Same board refresh the normal delete action performs.
+    _tickets = _tickets.filter(t => t.id !== pendingId);
+    if (document.getElementById(MODAL_ID)) _renderBoard();
+  } catch (err) {
+    // Network/API failure: the ticket stays on the board, the dialog is
+    // already closed, and the user sees no error dialog.
+    console.error('Failed to clean up empty placeholder ticket:', err);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1421,6 +1994,11 @@ function _openNewGroupDialog(cbs) {
           <input class="board-input" id="bg-name" placeholder="e.g. Website relaunch" maxlength="100" autocomplete="off">
         </div>
         <div class="board-field">
+          <label>Workspace <span style="opacity:.5;font-weight:normal">— optional, this project's own checkout</span></label>
+          <input class="board-input" id="bg-workspace" placeholder="e.g. /srv/projects/acme — empty = the shared code workspace" spellcheck="false" autocomplete="off">
+          <div class="board-gmgr-ws-state" id="bg-ws-state"></div>
+        </div>
+        <div class="board-field">
           <label>Workspace folder</label>
           <input class="board-input" id="bg-folder" placeholder="derived from the name" spellcheck="false" autocomplete="off">
           <div class="board-group-hint" id="bg-ws-hint">Leave empty to use the whole workspace.</div>
@@ -1439,6 +2017,8 @@ function _openNewGroupDialog(cbs) {
   document.body.appendChild(overlay);
 
   const nameInput = overlay.querySelector('#bg-name');
+  const wsInput = overlay.querySelector('#bg-workspace');
+  const wsState = overlay.querySelector('#bg-ws-state');
   const folderInput = overlay.querySelector('#bg-folder');
   const errorEl = overlay.querySelector('#bg-error');
   const createBtn = overlay.querySelector('#bg-create');
@@ -1476,7 +2056,11 @@ function _openNewGroupDialog(cbs) {
     createBtn.textContent = 'Creating…';
     errorEl.textContent = '';
     try {
-      const g = await _createGroup({ name, folder: folderInput.value.trim() });
+      const g = await _createGroup({
+        name,
+        workspace: wsInput.value.trim(),
+        folder: folderInput.value.trim(),
+      });
       close();
       if (cbs.onCreated) cbs.onCreated(g);
     } catch (e) {
@@ -1489,7 +2073,7 @@ function _openNewGroupDialog(cbs) {
   overlay.querySelector('#bg-close').addEventListener('click', cancel);
   overlay.querySelector('#bg-cancel').addEventListener('click', cancel);
   createBtn.addEventListener('click', create);
-  [nameInput, folderInput].forEach(inp =>
+  [nameInput, wsInput, folderInput].forEach(inp =>
     inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); create(); } }));
 
   // Backdrop click cancels — same press-started-on-backdrop guard as the
@@ -1500,22 +2084,41 @@ function _openNewGroupDialog(cbs) {
 
   nameInput.focus();
 
-  // Workspace folder suggestions: what actually exists in the coder workspace
-  // (the Settings value, or what docker-compose mounted via
+  // Workspace folder suggestions: what actually exists in the workspace the
+  // group will use — its own root once one is typed, otherwise the coder
+  // workspace (Settings value, or what docker-compose mounted via
   // ODYSSEUS_TICKET_WORKSPACE). Purely additive — the dialog works without it.
-  _fetchWorkspaceInfo().then((info) => {
+  const loadWorkspace = () => _fetchWorkspaceInfo(wsInput.value.trim()).then((info) => {
     if (closed) return;
+    const own = !!wsInput.value.trim();
+    // Validate on blur/typing pause rather than only on submit, and say what
+    // is wrong right next to the field it belongs to.
+    if (!own) {
+      wsState.className = 'board-gmgr-ws-state';
+      wsState.textContent = info.workspace
+        ? `Empty → the shared code workspace ${info.workspace}.`
+        : 'Empty → the shared code workspace (none configured yet).';
+    } else if (info.valid) {
+      wsState.className = 'board-gmgr-ws-state ok';
+      wsState.textContent = `✓ ${info.workspace} — this group's tickets are always worked on here.`;
+    } else {
+      wsState.className = 'board-gmgr-ws-state bad';
+      wsState.textContent = '✕ Not a usable directory. It must already exist and not be a sensitive path.';
+    }
     const hintEl = overlay.querySelector('#bg-ws-hint');
-    if (info.workspace && hintEl) {
-      const src = info.source === 'env' ? ' (mounted via ENV)' : '';
-      hintEl.textContent = `Subfolder of ${info.workspace}${src}. Leave empty to use the whole workspace.`;
+    if (hintEl) {
+      const root = info.workspace;
+      const src = (!own && info.source === 'env') ? ' (mounted via ENV)' : '';
+      hintEl.textContent = root
+        ? `Subfolder of ${root}${src}. Leave empty to use the whole workspace.`
+        : 'Leave empty to use the whole workspace.';
     }
     const folders = info.folders || [];
-    if (!folders.length) return;
-    const usedBy = {};
-    for (const g of _groups) { if (g.folder) usedBy[g.folder] = g.name; }
     const wrap = overlay.querySelector('#bg-suggest-wrap');
     const box = overlay.querySelector('#bg-suggest');
+    if (!folders.length) { wrap.style.display = 'none'; box.innerHTML = ''; return; }
+    const usedBy = {};
+    for (const g of _groups) { if (g.folder) usedBy[g.folder] = g.name; }
     box.innerHTML = folders.map(f => {
       const used = usedBy[f];
       const title = used ? `Already used by group “${used}”` : `Use folder “${f}”`;
@@ -1536,6 +2139,14 @@ function _openNewGroupDialog(cbs) {
     wrap.style.display = '';
     markSelectedChip();
   }).catch(() => { /* suggestions are optional */ });
+
+  loadWorkspace();
+  let wsTimer = null;
+  wsInput.addEventListener('input', () => {
+    clearTimeout(wsTimer);
+    wsTimer = setTimeout(loadWorkspace, 400);
+  });
+  wsInput.addEventListener('blur', () => { clearTimeout(wsTimer); loadWorkspace(); });
 }
 
 // ---------------------------------------------------------------------------
@@ -1554,23 +2165,46 @@ function _closeGroupsMenu() {
   dismissOrRemove(document.getElementById(GROUPS_MENU_ID));
 }
 
-// Toolbar "Groups" button: lists every group; picking one opens its skills
-// popup. A plain <select> can't do this — filtering and managing are different
-// actions, so the filter select stays as it is.
+// One-line summary of where a group's agents actually run: its own workspace
+// root if it has one, otherwise the shared coder workspace, narrowed by the
+// group's folder. Used in the menu, the manager list, and the detail pane.
+function _groupWorkspaceLabel(g) {
+  if (!g) return '';
+  const root = (g.workspace || '').trim();
+  const folder = (g.folder || '').trim();
+  if (root && folder) return `${root}/${folder}`;
+  if (root) return root;
+  if (folder) return `<workspace>/${folder}`;
+  return '<workspace>';
+}
+
+// Toolbar "Groups" button: every group with the workspace its tickets are
+// pinned to, plus the two actions that used to be hidden inside a ticket's
+// Group field. Picking a group opens the group manager on it. A plain <select>
+// can't do this — filtering and managing are different actions, so the filter
+// select stays as it is.
 function _toggleGroupsMenu(anchor) {
   if (document.getElementById(GROUPS_MENU_ID)) { _closeGroupsMenu(); return; }
   const menu = document.createElement('div');
   menu.className = 'board-groups-menu';
   menu.id = GROUPS_MENU_ID;
-  menu.innerHTML = _groups.length
+  const rows = _groups.length
     ? _groups.map(g => {
         const n = (g.skills || []).length;
-        return `<div class="board-groups-opt" data-group-id="${_esc(g.id)}"`
-          + ` title="Manage the default skills of “${_esc(g.name)}”">`
+        const ws = _groupWorkspaceLabel(g);
+        return `<div class="board-groups-opt" data-group-id="${_esc(g.id)}" role="button" tabindex="0"`
+          + ` title="Manage “${_esc(g.name)}” — workspace: ${_esc(ws)}">`
           + _groupChipHtml(g.name)
-          + `<span class="board-groups-count">${n ? `🧠 ${n}` : 'no skills'}</span></div>`;
+          + `<span class="board-groups-count">${n ? `🧠 ${n}` : 'no skills'}</span></div>`
+          + `<div class="board-groups-ws" title="${_esc(ws)}">📁 ${_esc(ws)}</div>`;
       }).join('')
-    : '<div class="board-groups-empty">No groups yet — create one from a ticket\'s Group field.</div>';
+    : '<div class="board-groups-empty">No groups yet — a group pins all its tickets to one workspace.</div>';
+  menu.innerHTML = rows
+    + '<div class="board-groups-sep"></div>'
+    + '<div class="board-groups-opt" data-action="new" role="button" tabindex="0"'
+    + ' title="Create a group and choose its workspace">➕ New group…</div>'
+    + '<div class="board-groups-opt" data-action="manage" role="button" tabindex="0"'
+    + ' title="Workspace, folder and skills of every group">⚙️ Manage groups…</div>';
   document.body.appendChild(menu);
 
   // position:fixed under the button, nudged back inside the viewport.
@@ -1585,10 +2219,22 @@ function _toggleGroupsMenu(anchor) {
     (ev) => !menu.contains(ev.target) && !anchor.contains(ev.target));
 
   menu.querySelectorAll('.board-groups-opt').forEach(opt => {
-    opt.addEventListener('click', () => {
+    const activate = () => {
+      const action = opt.dataset.action;
       const g = _groupById(opt.dataset.groupId);
       close();
-      if (g) _openGroupSkillsDialog(g.id);
+      if (action === 'new') {
+        _openNewGroupDialog({ onCreated: async () => { await _refreshSkillViews(); _renderGroupFilter(); } });
+      } else if (action === 'manage') {
+        _openGroupManager(null);
+      } else if (g) {
+        _openGroupManager(g.id);
+      }
+    };
+    opt.addEventListener('click', activate);
+    // The rows are real controls, so keyboard users get the same actions.
+    opt.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); activate(); }
     });
   });
 }
@@ -1702,6 +2348,281 @@ function _openGroupSkillsDialog(groupId) {
   overlay.querySelector('#gs-close').addEventListener('click', close);
   overlay.querySelector('#gs-done').addEventListener('click', close);
   // Backdrop click closes — same press-started-on-backdrop guard as elsewhere.
+  let downOnBackdrop = false;
+  overlay.addEventListener('mousedown', (e) => { downOnBackdrop = (e.target === overlay); });
+  overlay.addEventListener('click', (e) => { if (e.target === overlay && downOnBackdrop) close(); });
+}
+
+// ---------------------------------------------------------------------------
+// Group manager window
+// ---------------------------------------------------------------------------
+
+// The group menu the board was missing: every group in one list, and for the
+// selected one its WORKSPACE (own root and/or subfolder), color, description
+// and default skills — all editable in place. The workspace matters most: the
+// pipeline pins every ticket of a group to exactly this directory.
+function _openGroupManager(selectId) {
+  document.getElementById('board-gmgr-modal')?.remove();
+  const overlay = document.createElement('div');
+  overlay.className = 'modal';
+  overlay.id = 'board-gmgr-modal';
+  overlay.innerHTML = `
+    <div class="modal-content board-gmgr-content">
+      <div class="modal-header">
+        <h4 style="margin:0;margin-right:auto;">Groups</h4>
+        <button class="close-btn" id="gm-close" title="Close">✖</button>
+      </div>
+      <div class="board-gmgr-body">
+        <div class="board-gmgr-list">
+          <div class="board-gmgr-items" id="gm-items" role="listbox" aria-label="Ticket groups"></div>
+          <button class="board-btn primary" id="gm-new">➕ New group</button>
+        </div>
+        <div class="board-gmgr-detail" id="gm-detail"></div>
+      </div>
+    </div>`;
+  document.body.appendChild(overlay);
+
+  // Same window chrome as every other tool window: header-drag, resize, dock.
+  makeWindowDraggable(overlay, {
+    content: overlay.querySelector('.modal-content'),
+    header: overlay.querySelector('.modal-header'),
+    minWidth: 460,
+    minHeight: 340,
+    skipSelector: 'button, input, select, textarea, .close-btn, .board-btn, .board-chip',
+  });
+
+  let currentId = selectId || (_groups[0] && _groups[0].id) || null;
+  let wsTimer = null;
+
+  const itemsBox = overlay.querySelector('#gm-items');
+  const detailBox = overlay.querySelector('#gm-detail');
+
+  const renderList = () => {
+    if (!_groups.length) {
+      itemsBox.innerHTML = '<div class="board-gmgr-empty">No groups yet. A group bundles a project\'s '
+        + 'tickets and pins them all to one workspace.</div>';
+      return;
+    }
+    itemsBox.innerHTML = _groups.map(g => {
+      const n = g.ticket_count;
+      const skills = (g.skills || []).length;
+      const meta = [
+        (n === undefined || n === null) ? '' : `${n} 🎫`,
+        skills ? `${skills} 🧠` : '',
+      ].filter(Boolean).join(' · ');
+      return `<div class="board-gmgr-item${g.id === currentId ? ' selected' : ''}" data-group-id="${_esc(g.id)}"`
+        + ` role="option" tabindex="0" aria-selected="${g.id === currentId}"`
+        + ` title="${_esc(g.name)} — ${_esc(_groupWorkspaceLabel(g))}">`
+        + _groupChipHtml(g.name)
+        + `<span class="board-gmgr-meta">${_esc(meta)}</span></div>`;
+    }).join('');
+    itemsBox.querySelectorAll('.board-gmgr-item').forEach(el => {
+      const pick = () => { currentId = el.dataset.groupId; renderList(); renderDetail(); };
+      el.addEventListener('click', pick);
+      el.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick(); }
+      });
+    });
+  };
+
+  // Reflects the typed workspace back: is it usable, and what does the
+  // pipeline end up with? Validated as you type (debounced) instead of only
+  // on save, so a typo is visible where it happens.
+  const refreshWsState = (g) => {
+    const wsInput = overlay.querySelector('#gm-workspace');
+    const stateEl = overlay.querySelector('#gm-ws-state');
+    if (!wsInput || !stateEl) return;
+    const value = wsInput.value.trim();
+    stateEl.className = 'board-gmgr-ws-state';
+    stateEl.textContent = 'Checking…';
+    _fetchWorkspaceInfo(value).then((info) => {
+      if (!overlay.isConnected || overlay.querySelector('#gm-workspace') !== wsInput) return;
+      const folder = (overlay.querySelector('#gm-folder')?.value || '').trim();
+      if (!value) {
+        stateEl.className = 'board-gmgr-ws-state';
+        stateEl.textContent = info.workspace
+          ? `Empty → the shared code workspace ${info.workspace}${folder ? '/' + folder : ''}.`
+          : 'Empty → the shared code workspace (none configured yet).';
+      } else if (info.valid) {
+        stateEl.className = 'board-gmgr-ws-state ok';
+        stateEl.textContent = `✓ Agents for “${g.name}” always run in ${info.workspace}${folder ? '/' + folder : ''}.`;
+      } else {
+        stateEl.className = 'board-gmgr-ws-state bad';
+        stateEl.textContent = '✕ Not a usable directory — it must already exist and not be a sensitive path.';
+      }
+      const sug = overlay.querySelector('#gm-folder-suggest');
+      const folders = info.folders || [];
+      if (sug) {
+        sug.innerHTML = folders.map(f =>
+          `<button type="button" class="board-folder-chip${f === folder ? ' selected' : ''}"`
+          + ` data-folder="${_esc(f)}" title="Use folder “${_esc(f)}”">${_esc(f)}</button>`).join('');
+        sug.parentElement.style.display = folders.length ? '' : 'none';
+        sug.querySelectorAll('.board-folder-chip').forEach(chip => {
+          chip.addEventListener('click', () => {
+            const fi = overlay.querySelector('#gm-folder');
+            if (fi) { fi.value = chip.dataset.folder; refreshWsState(g); }
+          });
+        });
+      }
+    }).catch(() => {
+      stateEl.className = 'board-gmgr-ws-state';
+      stateEl.textContent = '';
+    });
+  };
+
+  const renderDetail = () => {
+    const g = _groupById(currentId);
+    if (!g) {
+      detailBox.innerHTML = '<div class="board-gmgr-placeholder">Select a group on the left,<br>'
+        + 'or create one to give a project its own workspace.</div>';
+      return;
+    }
+    detailBox.innerHTML = `
+      <div class="board-field">
+        <label for="gm-name">Name</label>
+        <input class="board-input" id="gm-name" maxlength="100" autocomplete="off" value="${_esc(g.name)}">
+      </div>
+      <div class="board-field">
+        <label for="gm-workspace">Workspace <span style="opacity:.5;font-weight:normal">— this project's own checkout</span></label>
+        <input class="board-input" id="gm-workspace" spellcheck="false" autocomplete="off"
+               placeholder="empty = the shared code workspace" value="${_esc(g.workspace || '')}">
+        <div class="board-gmgr-ws-state" id="gm-ws-state"></div>
+      </div>
+      <div class="board-field">
+        <label for="gm-folder">Folder inside that workspace</label>
+        <input class="board-input" id="gm-folder" spellcheck="false" autocomplete="off"
+               placeholder="empty = the workspace root itself" value="${_esc(g.folder || '')}">
+        <div class="board-group-hint">Relative, e.g. <code>my-app</code> or <code>clients/acme</code>.</div>
+      </div>
+      <div class="board-field" style="display:none">
+        <label>Existing folders there</label>
+        <div class="board-folder-suggest" id="gm-folder-suggest"></div>
+      </div>
+      <div class="board-field">
+        <label for="gm-color">Color</label>
+        <div class="board-gmgr-row">
+          <input type="color" id="gm-color" value="${_esc(g.color || '#8b5cf6')}"
+                 style="width:44px;height:32px;padding:2px;background:none;border:none;cursor:pointer;"
+                 title="Chip color on the board">
+          ${_groupChipHtml(g.name)}
+        </div>
+      </div>
+      <div class="board-field">
+        <label for="gm-desc">Description</label>
+        <textarea class="board-input" id="gm-desc" rows="2"
+                  placeholder="What this project is (optional)">${_esc(g.description || '')}</textarea>
+      </div>
+      <div class="board-group-error" id="gm-error"></div>
+      <div class="board-gmgr-row" style="justify-content:flex-end;">
+        <button class="board-btn board-gmgr-danger" id="gm-delete"
+                title="Delete the group — its tickets survive and become ungrouped">🗑 Delete</button>
+        <button class="board-btn" id="gm-skills">🧠 Skills (${(g.skills || []).length})</button>
+        <button class="board-btn primary" id="gm-save">Save</button>
+      </div>
+      <div class="board-group-hint">
+        Every ticket in this group is worked on in this workspace. The only exception is a ticket
+        whose title names one explicitly, e.g. <code>[workspace: /srv/other]</code>.
+      </div>`;
+
+    const errEl = detailBox.querySelector('#gm-error');
+    const wsInput = detailBox.querySelector('#gm-workspace');
+    const folderInput = detailBox.querySelector('#gm-folder');
+    const saveBtn = detailBox.querySelector('#gm-save');
+
+    refreshWsState(g);
+    const scheduleWs = () => { clearTimeout(wsTimer); wsTimer = setTimeout(() => refreshWsState(g), 400); };
+    wsInput.addEventListener('input', scheduleWs);
+    wsInput.addEventListener('blur', () => { clearTimeout(wsTimer); refreshWsState(g); });
+    folderInput.addEventListener('blur', () => refreshWsState(g));
+
+    detailBox.querySelectorAll('input, textarea').forEach(inp => {
+      inp.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && inp.tagName !== 'TEXTAREA') { e.preventDefault(); saveBtn.click(); }
+      });
+    });
+
+    saveBtn.addEventListener('click', async () => {
+      errEl.textContent = '';
+      const name = detailBox.querySelector('#gm-name').value.trim();
+      if (!name) { errEl.textContent = 'A group name is required.'; return; }
+      // Loading → success/error, never a click with no response.
+      saveBtn.disabled = true;
+      const label = saveBtn.textContent;
+      saveBtn.textContent = 'Saving…';
+      try {
+        await _updateGroup(g.id, {
+          name,
+          workspace: wsInput.value.trim(),
+          folder: folderInput.value.trim(),
+          color: detailBox.querySelector('#gm-color').value,
+          description: detailBox.querySelector('#gm-desc').value.trim(),
+        });
+        await _refreshSkillViews();
+        _renderGroupFilter();
+        renderList();
+        renderDetail();
+        _toast(`Group “${name}” saved`);
+      } catch (e) {
+        errEl.textContent = e.message || 'Failed to save the group';
+      } finally {
+        saveBtn.disabled = false;
+        saveBtn.textContent = label;
+      }
+    });
+
+    detailBox.querySelector('#gm-skills').addEventListener('click', () => _openGroupSkillsDialog(g.id));
+
+    detailBox.querySelector('#gm-delete').addEventListener('click', async () => {
+      if (!confirm(`Delete the group “${g.name}”?\n\nIts tickets are kept — they just become ungrouped.`)) return;
+      try {
+        await _deleteGroup(g.id);
+        currentId = null;
+        await _refreshSkillViews();
+        _renderGroupFilter();
+        currentId = (_groups[0] && _groups[0].id) || null;
+        renderList();
+        renderDetail();
+        _toast('Group deleted');
+      } catch (e) {
+        errEl.textContent = e.message || 'Failed to delete the group';
+      }
+    });
+  };
+
+  overlay.querySelector('#gm-new').addEventListener('click', () => {
+    _openNewGroupDialog({
+      onCreated: async (g) => {
+        await _refreshSkillViews();
+        _renderGroupFilter();
+        if (g && g.id) currentId = g.id;
+        renderList();
+        renderDetail();
+      },
+    });
+  });
+
+  renderList();
+  renderDetail();
+
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    clearTimeout(wsTimer);
+    document.removeEventListener('keydown', onKey, true);
+    overlay.remove();
+  };
+  const onKey = (e) => {
+    if (e.key !== 'Escape' || !document.getElementById('board-gmgr-modal')) return;
+    // The "New group" dialog and the skills window stack on top of this one —
+    // they own Escape while open, so this must not swallow it.
+    if (document.getElementById('board-group-modal') || document.getElementById('board-gskills-modal')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    close();
+  };
+  document.addEventListener('keydown', onKey, true);
+  overlay.querySelector('#gm-close').addEventListener('click', close);
   let downOnBackdrop = false;
   overlay.addEventListener('mousedown', (e) => { downOnBackdrop = (e.target === overlay); });
   overlay.addEventListener('click', (e) => { if (e.target === overlay && downOnBackdrop) close(); });
@@ -1866,10 +2787,13 @@ function _aiSectionHtml(t) {
       </div>
       ${_aiLiveHtml(ps)}`;
   }
+  // Not running any more → the one-line verdict of the last run goes first, so
+  // "did it work?" is answered before any of the long stage comments.
+  const verdict = _verdictBannerHtml(t);
   // Show the assign button for any New ticket that is not currently running —
   // including one whose earlier run was stopped or errored (re-assign).
   if (t.status === 'New') {
-    return `
+    return `${verdict}
       <div class="board-ai-box" id="bd-ai-box" data-id="ai">
         <button class="board-btn" id="bd-assign-ai" data-id="assign" title="Assign the AI pipeline to this ticket">✦ Assign to AI</button>
         <span class="board-card-meta" id="bd-ai-status" data-id="status">${ps && ps.status === 'stopped' ? '⏹ previous run stopped' : ''}</span>
@@ -1882,7 +2806,7 @@ function _aiSectionHtml(t) {
       : ps.status === 'stopped' ? '⏹ AI stopped by user'
       : `✦ AI: ${_esc(ps.status)}`;
     const detail = ps.stage ? ` (${_esc(ps.stage)})` : '';
-    return `
+    return `${verdict}
       <div class="board-ai-box" id="bd-ai-box" data-id="ai">
         <span class="board-card-meta" id="bd-ai-status" data-id="status">${label}${detail}</span>
         ${tokHtml}
@@ -1890,9 +2814,10 @@ function _aiSectionHtml(t) {
   }
   // Finished (done) pipelines keep their cost visible.
   if (tokHtml) {
-    return `<div class="board-ai-box" id="bd-ai-box" data-id="ai">${tokHtml}</div>`;
+    return `${verdict}<div class="board-ai-box" id="bd-ai-box" data-id="ai">${tokHtml}</div>`;
   }
-  return '';
+  // No token badge at all — the verdict alone is still worth showing.
+  return verdict;
 }
 
 function _skillChipsHtml(t) {
@@ -2145,7 +3070,7 @@ function _detailHtml(t) {
           <div class="board-field"><label>Assignee</label>
             <input class="board-input" id="bd-assignee" value="${_esc(t.assignee || '')}" placeholder="—"></div>
           <div class="board-field"><label>Group</label>
-            <select class="board-select" id="bd-group" title="Project group — the AI pipeline works in this group's workspace folder">${groupOpts}</select></div>
+            <select class="board-select" id="bd-group" title="Project group — the AI pipeline always works in this group's workspace">${groupOpts}</select></div>
         </div>
         <div class="board-field" data-id="skills">
           <label>Skills <span style="opacity:.5;font-weight:normal">— the AI coder follows these procedures</span></label>
@@ -2168,6 +3093,9 @@ function _detailHtml(t) {
         </div>
         <div style="display:flex;gap:8px;align-items:center;" data-id="actions">
           <button class="board-btn primary" id="bd-save">Save changes</button>
+          ${t.archived
+            ? '<button class="board-btn" id="bd-archive-toggle" data-action="restore" title="Move this ticket back into its column">↩ Restore from archive</button>'
+            : '<button class="board-btn" id="bd-archive-toggle" data-action="archive" title="Move this ticket into the archive (nothing is deleted)">🗄 Archive</button>'}
           <button class="board-btn" id="bd-delete" style="color:var(--red);border-color:color-mix(in srgb,var(--red) 30%,transparent);">Delete ticket</button>
           <span style="flex:1"></span>
           <span class="board-card-meta">created ${_esc(_timeAgo(t.created_at))}</span>
@@ -2304,6 +3232,8 @@ function _historyHtml(e) {
     case 'linked': label = `linked ${_esc(e.field || 'ticket')} <b>${_esc((e.to_value || '').slice(0, 8))}</b>`; break;
     case 'attached': label = `attached <b>${_esc(e.to_value || 'an image')}</b>`; break;
     case 'attachment_deleted': label = `removed attachment <b>${_esc(e.to_value || '')}</b>`; break;
+    case 'archived': label = 'moved the ticket to the archive'; break;
+    case 'unarchived': label = 'restored the ticket from the archive'; break;
     default: label = _esc(e.event_type);
   }
   const who = e.actor ? _esc(e.actor) : 'someone';
@@ -2322,7 +3252,7 @@ function _historyHtml(e) {
 function _bindDetailEvents(modal, data) {
   const id = data.id;
   _detailData = data;
-  _on(modal.querySelector('#board-detail-close'), 'click', () => _closeDetail());
+  _on(modal.querySelector('#board-detail-close'), 'click', () => _handleCloseTicketModal());
 
   // Window chrome: the dialog drags, edge-docks and top-snaps to fullscreen
   // exactly like the board window, via the same shared helper. Bound once —
@@ -2422,6 +3352,23 @@ function _bindDetailEvents(modal, data) {
     } catch (_) { _toast('Failed to save'); }
   });
 
+  // Archive / restore share ONE stable button id: _reloadDetail morphs the
+  // dialog in place and reuses the same DOM node (it only rewrites the
+  // attributes), so two ids on the same node would keep the first binding
+  // forever. The current action is read off `data-action` at click time.
+  _on(modal.querySelector('#bd-archive-toggle'), 'click', async (e) => {
+    const btn = e.currentTarget;
+    const restoring = btn.dataset.action === 'restore';
+    try {
+      if (restoring) await _unarchiveTicket(id);
+      else await _archiveTicket(id);
+    } catch (_) { _toast(restoring ? 'Failed to restore' : 'Failed to archive'); return; }
+    await _fetchTickets();
+    if (_archiveOpen) { await _fetchArchived(); _renderArchive(); }
+    if (document.getElementById(MODAL_ID)) _renderBoard();
+    _reloadDetail(id);
+  });
+
   // Skills: the shared picker (_mountSkillPicker) plus the chip row. Chips
   // persist immediately — no Save click needed. When the ticket is grouped,
   // the scope select writes the skill to the GROUP's defaults instead, which
@@ -2477,6 +3424,8 @@ function _bindDetailEvents(modal, data) {
     try {
       await _deleteTicket(id);
       _tickets = _tickets.filter(t => t.id !== id);
+      // Already gone — the close routine must not try to delete it again.
+      if (_pendingNewTicketId === id) { _pendingNewTicketId = null; _pendingNewTicketDefaults = null; }
       _closeDetail();
       if (document.getElementById(MODAL_ID)) _renderBoard();
     } catch (_) { _toast('Failed to delete'); }
@@ -2658,10 +3607,15 @@ function _boardSignature() {
       return [t.id, t.status, t.position || 0, t.title || '', t.priority || '',
               t.assignee || '', t.group || '', String(t.description || '').slice(0, 200),
               ps ? [ps.status || '', ps.stage || '', round] : null,
+              // Verdict chip: a run finishing changes nothing else on the card.
+              ps && ps.outcome ? [ps.outcome.result || '', ps.outcome.at || ''] : null,
               // Queue badge: repaint when the ticket advances in the AI queue,
               // otherwise "In Queue: 3/5" would freeze at its first value.
               [!!t.queued, t.queue_position || 0, t.queue_length || 0]];
     }),
+    // Archive view state — so the live poll doesn't fight the open archive.
+    _archiveOpen,
+    _archived.length,
   ]);
 }
 
@@ -2680,7 +3634,9 @@ async function _livePollTick() {
   // own AI poll handles its content.)
   if (!document.hidden && _isVisible() && !_dragId && !_composerStatus) {
     await _fetchTickets();
-    if (_boardSignature() !== _boardSig) _renderBoard();
+    // While the archive view is open #board-columns is hidden — repainting it
+    // would only fight the archive (and re-show the columns via _renderBoard).
+    if (!_archiveOpen && _boardSignature() !== _boardSig) _renderBoard();
   }
   _scheduleLivePoll();
 }
@@ -2769,8 +3725,9 @@ async function _activityTick() {
 /** Re-check the indicator right away (e.g. straight after "Assign to AI"). */
 export function refreshAiActivity() { _activityTick(); }
 
-// Exposed for tests: the incremental update path the poll drives.
-export { _reloadDetail };
+// Exposed for tests: the incremental update path the poll drives, and the
+// pure emptiness check behind the placeholder cleanup.
+export { _reloadDetail, isEmptyPlaceholderTicket };
 
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) _activityTick();

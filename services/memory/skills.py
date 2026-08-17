@@ -555,41 +555,60 @@ class SkillsManager:
     # Reading a single skill (used by the skill_view tool)
     # ----------------------------------------------------------------------
 
-    def read_skill_md(self, name: str, owner: Optional[str] = None) -> Optional[str]:
+    def _find_skill_file(self, name: str, owner: Optional[str] = None) -> Optional[str]:
+        """Path of a skill's SKILL.md for this owner, or None.
+
+        The one place the (name, owner) -> file lookup lives; read_skill_md,
+        read_skill_reference and skill_dir all go through it so they can never
+        disagree about which skill a name resolves to.
+        """
         for path in self._iter_skill_files():
             sk = self._read_skill(path)
             if not sk or sk.name != name:
                 continue
             if (sk.owner or "") != (owner or ""):
                 continue
-            try:
-                with open(path, encoding="utf-8") as f:
-                    return f.read()
-            except Exception:
-                return None
+            return path
         return None
+
+    def skill_dir(self, name: str, owner: Optional[str] = None) -> Optional[str]:
+        """The skill's directory on disk, or None if the name does not resolve.
+
+        A skill is a FOLDER, not just its SKILL.md: many ship scripts/,
+        references/ and data/ that the markdown tells the agent to run or read.
+        Without this path an agent that is handed the text alone has to hunt the
+        filesystem for the folder before it can use any of that.
+        """
+        path = self._find_skill_file(name, owner=owner)
+        return os.path.dirname(path) if path else None
+
+    def read_skill_md(self, name: str, owner: Optional[str] = None) -> Optional[str]:
+        path = self._find_skill_file(name, owner=owner)
+        if not path:
+            return None
+        try:
+            with open(path, encoding="utf-8") as f:
+                return f.read()
+        except Exception:
+            return None
 
     def read_skill_reference(self, name: str, ref_path: str, owner: Optional[str] = None) -> Optional[str]:
         """Read a sub-file under the skill's directory (references/, etc).
         Refuses path traversal."""
-        for path in self._iter_skill_files():
-            sk = self._read_skill(path)
-            if not sk or sk.name != name:
-                continue
-            if (sk.owner or "") != (owner or ""):
-                continue
-            base = os.path.realpath(os.path.dirname(path))
-            target = os.path.realpath(os.path.join(base, ref_path))
-            if os.path.commonpath([base, target]) != base or target == os.path.dirname(path):
-                return None
-            if not os.path.isfile(target):
-                return None
-            try:
-                with open(target, encoding="utf-8") as f:
-                    return f.read()
-            except Exception:
-                return None
-        return None
+        path = self._find_skill_file(name, owner=owner)
+        if not path:
+            return None
+        base = os.path.realpath(os.path.dirname(path))
+        target = os.path.realpath(os.path.join(base, ref_path))
+        if os.path.commonpath([base, target]) != base or target == os.path.dirname(path):
+            return None
+        if not os.path.isfile(target):
+            return None
+        try:
+            with open(target, encoding="utf-8") as f:
+                return f.read()
+        except Exception:
+            return None
 
     # ----------------------------------------------------------------------
     # Index — the lightweight summary injected into the system prompt

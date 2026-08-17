@@ -152,6 +152,27 @@ def test_patch_preflight_is_allowed_by_configured_cors_methods():
     assert response.status_code == 200
 
 
+def test_dockerfile_installs_sudo():
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    install_block = dockerfile.split(
+        "RUN apt-get update && apt-get install -y --no-install-recommends \\", 1
+    )[-1].split("rm -rf /var/lib/apt/lists/*", 1)[0]
+    assert "sudo" in install_block
+
+
+def test_entrypoint_grants_passwordless_sudo_before_dropping_privileges():
+    script = (ROOT / "docker" / "entrypoint.sh").read_text(encoding="utf-8")
+    assert "/etc/sudoers.d/odysseus" in script
+    assert "ALL=(ALL) NOPASSWD: ALL" in script
+    assert "chmod 0440" in script
+
+    sudoers_block = script.index("/etc/sudoers.d/odysseus")
+    user_resolved = script.index('ODY_USER="$(getent passwd "$PUID" | cut -d: -f1)"')
+    final_exec = script.index('exec "$GOSU_BIN" "$ODY_USER" "$@"')
+
+    assert user_resolved < sudoers_block < final_exec
+
+
 def test_testing_docs_use_project_venv_for_python_validation():
     stale_patterns = [
         "python3 -m pytest",

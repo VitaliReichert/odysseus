@@ -18,6 +18,15 @@ once, and the ticket sat in Reviewable for over 40 minutes:
 So: one tool call is bounded (the agent survives it and carries on), the whole
 stage is bounded as a backstop (it parks the ticket with an explanation), and
 the agent's live activity is mirrored into pipeline_state as it happens.
+
+The stage backstop then over-corrected. A flat wall clock cannot tell a wedged
+stage from a slow one, and an overnight run proved which way it errs: two
+Reviewers were killed at exactly 3600.0s while mid-round, each waiting on a
+background test run it was polling with `sleep 300`/`sleep 420`, and each lost
+its entire review to a comment insisting it was "almost certainly stuck, not
+slow". So the wedge detector now measures what "wedged" actually means —
+silence, via the same live-progress events already being reported — and the
+wall clock is demoted to an absolute ceiling that says so when it fires.
 """
 
 import asyncio
@@ -220,11 +229,21 @@ def test_stage_timeouts_are_configurable_with_sane_defaults(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
+def _fast_deadlines(monkeypatch, *, stall, ceiling):
+    """Shrink both stage deadlines so a test can hit them in milliseconds."""
+    monkeypatch.setattr(tp, "_STALL_POLL_S", 0.02)
+    monkeypatch.setattr(tp, "_STALL_TOOL_MARGIN_S", 0.0)
+    monkeypatch.setattr(tp, "_STAGE_TOOL_TIMEOUT", 0.0)
+    monkeypatch.setattr(tp, "_STAGE_STALL_SECONDS", stall)
+    monkeypatch.setattr(tp, "_STAGE_MAX_SECONDS", {"reviewer": ceiling})
+
+
 def test_wedged_stage_is_aborted_and_says_so(all_stages, monkeypatch):
     """A stage that never returns must park the ticket with an explanation
     instead of leaving it "running" forever."""
     tid = _make_ticket()
-    monkeypatch.setattr(tp, "_STAGE_MAX_SECONDS", {"reviewer": 0.15})
+    # Ceiling far away: what ends this run is the silence, not the clock.
+    _fast_deadlines(monkeypatch, stall=0.15, ceiling=600.0)
 
     async def wedged(stage, ticket_id, owner, feedback=None):
         await asyncio.sleep(30)
@@ -234,12 +253,122 @@ def test_wedged_stage_is_aborted_and_says_so(all_stages, monkeypatch):
 
     joined = "\n".join(_bodies(tid))
     assert "was aborted" in joined
-    assert "stuck, not slow" in joined
-    assert "max_seconds" in joined              # how to raise it, if it was genuinely slow
+    assert "did nothing" in joined
+    assert "wedged rather than slow" in joined
     state = tp._get_state(tid, None)
     assert state.get("status") == "error"
     assert state.get("stage") is None           # unlocked for re-assignment
     assert state.get("live") is None            # no phantom "still working" panel
+
+
+def test_a_busy_stage_is_never_called_wedged(all_stages, monkeypatch):
+    """The regression this whole mechanism exists for.
+
+    Two overnight Reviewers were killed at exactly 3600.0s while mid-round,
+    waiting on a background test run they were polling with `sleep 300`. Both
+    were working; the flat wall clock could not tell that from a hang, so both
+    reviews were destroyed under a comment insisting the stage was "almost
+    certainly stuck". Activity must buy a stage time, no matter how long it has
+    already been running.
+    """
+    tid = _make_ticket()
+    _fast_deadlines(monkeypatch, stall=0.2, ceiling=600.0)
+
+    async def busy(stage, ticket_id, owner, feedback=None, *, pulse=None):
+        # Runs for many stall windows, but never silent for one of them.
+        for _ in range(20):
+            await asyncio.sleep(0.05)
+            pulse.touch("bash: sleep 300; tail -3 /tmp/revfull.log")
+        return "All good.\nVERDICT: PASS", None, False
+
+    monkeypatch.setattr(tp, "_run_stage", busy)
+    asyncio.run(tp._drive(tid, None))
+
+    joined = "\n".join(_bodies(tid))
+    assert "was aborted" not in joined
+    assert "Review passed" in joined
+
+
+def test_ceiling_abort_does_not_claim_the_stage_was_stuck(all_stages, monkeypatch):
+    """Hitting the ceiling while still active is a budget limit, not a hang —
+    and the comment must point at a Settings field that actually exists."""
+    tid = _make_ticket()
+    _fast_deadlines(monkeypatch, stall=600.0, ceiling=0.2)
+
+    async def busy_forever(stage, ticket_id, owner, feedback=None, *, pulse=None):
+        while True:
+            await asyncio.sleep(0.02)
+            pulse.touch("bash: sleep 420; tail -8 /tmp/step16.log")
+
+    monkeypatch.setattr(tp, "_run_stage", busy_forever)
+    asyncio.run(tp._drive(tid, None))
+
+    joined = "\n".join(_bodies(tid))
+    assert "ceiling" in joined
+    assert "still working when it was cut off" in joined
+    assert "stuck" not in joined
+    # The knob it names must be a real, persisted setting (see test below).
+    assert "Max seconds" in joined
+    # And it must say where the stage died, not just that it did.
+    assert "sleep 420" in joined
+    assert tp._get_state(tid, None).get("stage") is None
+
+
+def test_live_progress_is_what_feeds_the_watchdog():
+    """The wiring the watchdog stands on: every event the agent loop reports
+    counts as being alive, and the timer-driven heartbeat does NOT.
+
+    Getting that backwards either way is silent and expensive — count the
+    heartbeat and nothing is ever detected as wedged; miss a real event and a
+    working stage gets killed, which is the bug this replaced.
+    """
+    pulse = tp._Pulse()
+    live = tp._LiveProgress("t", None, "reviewer", "Reviewer", 25, pulse=pulse)
+
+    def _stamps(fn):
+        before = pulse.at
+        pulse.at = before - 5.0          # age the pulse, then act
+        fn()
+        return pulse.at > before - 5.0
+
+    assert _stamps(lambda: live.round(3))
+    assert _stamps(lambda: live.text("thinking out loud"))
+    assert _stamps(lambda: live.tool_start("bash", "pytest tests/ -q"))
+    assert _stamps(lambda: live.tool_progress(1.0, "collected 812 items"))
+    assert _stamps(lambda: live.tool_done("812 passed"))
+    assert _stamps(lambda: live.note("building the code knowledge graph…"))
+
+    # The heartbeat fires on a timer whether or not anything is happening — it
+    # is exactly the "looks busy, is dead" case the watchdog must still catch.
+    assert not _stamps(lambda: live.flush(force=True))
+
+    # And it records WHERE the stage was, for the abort comment.
+    live.tool_start("bash", "sleep 420; tail -8 /tmp/step16.log")
+    assert "sleep 420" in pulse.what
+
+
+def test_stall_window_is_floored_above_the_tool_cap(monkeypatch):
+    """One tool call may legitimately run in silence for the whole tool cap, so
+    a stall window at or below it would abort healthy stages."""
+    cfg = {}
+    monkeypatch.setattr(tp, "get_stage_config", lambda stage: cfg)
+
+    cfg.clear()
+    cfg.update({"tool_timeout": 600, "stall_seconds": 60})
+    stall, _ = tp._stage_deadlines("reviewer")
+    assert stall == 600 + tp._STALL_TOOL_MARGIN_S
+
+    # A stall window above the floor is honoured as given.
+    cfg.update({"tool_timeout": 60, "stall_seconds": 900})
+    stall, ceiling = tp._stage_deadlines("reviewer")
+    assert stall == 900
+    assert ceiling == tp._STAGE_MAX_SECONDS["reviewer"]
+
+    # Blank/garbage falls back to the defaults, never to "no bound".
+    cfg.clear()
+    stall, ceiling = tp._stage_deadlines("reviewer")
+    assert stall >= tp._STAGE_STALL_SECONDS
+    assert ceiling == tp._STAGE_MAX_SECONDS["reviewer"]
 
 
 def test_a_normal_stage_is_not_cut_short(all_stages, monkeypatch):

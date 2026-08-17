@@ -87,6 +87,16 @@ TOOL_TAGS = {"bash", "python", "web_search", "web_fetch", "read_file", "write_fi
              "manage_endpoints", "manage_mcp", "manage_webhooks",
              "manage_tokens", "manage_documents", "manage_settings",
              "manage_notes", "manage_tickets", "manage_calendar",
+             # Read-only board lookup. It is the ONLY ticket tool the pipeline
+             # stages get (see _REVIEWER_TOOLS / _FORMULATOR_TOOLS), their
+             # prompts tell them to use it, and tool_execution dispatches it —
+             # but without this entry neither channel could ever reach that
+             # dispatcher: function_call_to_tool_block rejected every native
+             # call as "Unknown function call", and _TOOL_BLOCK_RE (built from
+             # this set) never matched the fenced form either. A reviewer whose
+             # first move was ticket_lookup therefore ended its run on round 1
+             # with no review at all.
+             "ticket_lookup",
              "resolve_contact", "manage_contact",
              # Email tool names come from BUILTIN_EMAIL_TOOLS (unioned below)
              # so the fence regex, dispatch, and non-admin blocklist all cover
@@ -101,7 +111,7 @@ TOOL_TAGS = {"bash", "python", "web_search", "web_fetch", "read_file", "write_fi
              "list_downloads", "cancel_download",
              "search_hf_models", "list_cached_models",
              "list_serve_presets", "serve_preset", "adopt_served_model",
-             "list_cookbook_servers",
+             "list_cookbook_servers", "tail_serve_output",
              # Other tools the agent reaches for that were also missing.
              "edit_image", "trigger_research", "manage_research",
              # Generic loopback to any UI-button endpoint (cookbook,
@@ -131,6 +141,11 @@ from src.tool_parsing import (  # noqa: E402, F401
 from src.tool_schemas import (  # noqa: E402, F401
     FUNCTION_TOOL_SCHEMAS,
     function_call_to_tool_block,
+    native_call_reject_reason,
+    NATIVE_CALL_OK,
+    NATIVE_CALL_UNKNOWN_TOOL,
+    NATIVE_CALL_BAD_ARGUMENTS,
+    NATIVE_CALL_MISSING_ARGUMENTS,
 )
 
 # Execution

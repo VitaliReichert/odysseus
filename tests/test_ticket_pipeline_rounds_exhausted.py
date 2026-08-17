@@ -318,7 +318,7 @@ def test_graph_is_built_before_a_stage_and_refreshed_after_the_coder(tmp_path, m
         return True
 
     monkeypatch.setattr(tp, "_ensure_code_graph", fake_ensure)
-    monkeypatch.setattr(tp, "_ticket_workspace", lambda owner, group: str(tmp_path))
+    monkeypatch.setattr(tp, "_ticket_workspace", lambda owner, group, title=None: str(tmp_path))
     monkeypatch.setattr(tp, "get_stage_config",
                         lambda stage: {"enabled": stage == "coder", "name": stage.capitalize(),
                                        "workspace": str(tmp_path)})

@@ -274,8 +274,26 @@ def vet_workspace(raw: str) -> Optional[str]:
 
 def agent_cwd() -> str:
     """Working directory for agent subprocesses (bash/python/background jobs):
-    the active workspace when set, else the persistent data dir."""
-    return get_active_workspace() or _AGENT_WORKDIR
+    the active workspace when set, else the persistent data dir.
+
+    The workspace is a configured value (a group's path), so it can name a
+    directory that has since been deleted or was never created. Spawning with
+    such a cwd raises FileNotFoundError/NotADirectoryError inside the spawn
+    call, which would surface to the agent as an opaque "bash: [Errno 2]" and
+    leave it with no working shell at all. Falling back to the persistent data
+    dir keeps the session usable; the error names the offending path so the
+    misconfiguration is visible in the log.
+    """
+    ws = get_active_workspace()
+    if not ws:
+        return _AGENT_WORKDIR
+    if not os.path.isdir(ws):
+        logger.error(
+            "agent_cwd: configured workspace path %r is not an existing directory; "
+            "falling back to %r", ws, _AGENT_WORKDIR,
+        )
+        return _AGENT_WORKDIR
+    return ws
 
 
 def get_mcp_manager():
@@ -523,12 +541,18 @@ async def _direct_fallback(
     session_id: Optional[str] = None,
     owner: Optional[str] = None,
 ) -> Optional[Dict]:
+    # PWD is inherited from the SERVER process, so without this every spawned
+    # tool would advertise the server's directory while actually running in the
+    # workspace (bash rewrites PWD for itself; `python` and anything reading
+    # os.environ["PWD"] does not). Pin it to the directory we really spawn in.
+    _cwd = agent_cwd()
     _subproc_env = {
         **os.environ,
         "TERM": "xterm-256color",
         "COLUMNS": "120",
         "LINES": "40",
         "HOME": _AGENT_WORKDIR,
+        "PWD": _cwd,
     }
 
     try:
@@ -537,6 +561,10 @@ async def _direct_fallback(
             "subproc_env": _subproc_env,
             "session_id": session_id,
             "owner": owner,
+            # Explicit: the caller already resolved the workspace for this turn,
+            # so the spawn sites take it as a parameter instead of re-reading a
+            # global (and cannot drift from the PWD advertised above).
+            "cwd": _cwd,
         }
 
         from src.agent_tools import TOOL_HANDLERS

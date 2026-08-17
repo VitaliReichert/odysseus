@@ -616,12 +616,13 @@ FUNCTION_TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "manage_tickets",
-            "description": "Manage Kanban board tickets: list, view, create, update, move, comment, delete, assign_ai, stop_ai — plus ticket groups (projects): set_group, list_groups, create_group, update_group, delete_group. The board has five fixed columns in order: New, Ready, Working, Reviewable, Done. New tickets start in 'New'. Use list to see the whole board (grouped by column), view with a ticket id (8-char prefix is fine) for full detail including comments and history, create to add a ticket, move to change its column, comment to leave a note on it, and update to change title/description/priority/assignee/group. action='assign_ai' hands a ticket in 'New' to the autonomous AI pipeline (Formulator → Coder → Reviewer) which implements it in the configured code workspace and drives it to Done on its own; on create, set assign_ai=true to create the ticket and hand it off in one step. action='stop_ai' stops a running AI pipeline on a ticket. GROUPS: a group (aka project/tag) bundles tickets that belong to one project AND confines the AI pipeline to the group's subfolder of the code workspace — so several projects can share one workspace without touching each other. Group tickets proactively: when tickets clearly belong to a project, assign them (set_group creates unknown groups automatically; folder defaults to a slug of the name). When a new ticket arises out of an existing one (follow-up idea, split-off subtask), pass parent_id on create to link the two tickets. Every change is recorded in the ticket's history automatically.",
+            "description": "Manage Kanban board tickets: list, view, create, update, move, comment, delete, assign_ai, stop_ai — plus ticket groups (projects): set_group, list_groups, create_group, update_group, delete_group. The board has five fixed columns in order: New, Ready, Working, Reviewable, Done. New tickets start in 'New'. Use list to see the whole board (grouped by column), view with a ticket id (8-char prefix is fine) for full detail including comments and history, create to add a ticket, move to change its column, comment to leave a note on it, and update to change title/description/priority/assignee/group. action='assign_ai' hands a ticket in 'New' to the autonomous AI pipeline (Formulator → Coder → Reviewer) which implements it in the configured code workspace and drives it to Done on its own; on create, set assign_ai=true to create the ticket and hand it off in one step. action='stop_ai' stops a running AI pipeline on a ticket. GROUPS: a group (aka project/tag) bundles tickets that belong to one project AND pins the AI pipeline to that group's workspace — either its own absolute workspace root ('workspace') or a subfolder of the shared code workspace ('folder'), so several projects never touch each other. A grouped ticket ALWAYS runs in its group's workspace; the only exception is a ticket whose TITLE names one explicitly, e.g. 'Fix importer [workspace: /srv/other]'. Group tickets proactively: when tickets clearly belong to a project, assign them (set_group creates unknown groups automatically; folder defaults to a slug of the name). When a new ticket arises out of an existing one (follow-up idea, split-off subtask), pass parent_id on create to link the two tickets. ARCHIVE: archived tickets are hidden from the five columns but keep all their data (comments, history, attachments) and their column, so they can be restored — action='archive' moves a single ticket into the archive, action='unarchive' restores it into the column it came from, action='archive_done' archives every ticket in Done at once, and action='list' with archived=true lists the archive instead of the board. Every change is recorded in the ticket's history automatically.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {"type": "string",
                                "enum": ["list", "view", "create", "update", "move", "comment", "assign_ai", "stop_ai", "delete",
+                                        "archive", "unarchive", "archive_done",
                                         "set_group", "list_groups", "create_group", "update_group", "delete_group"],
                                "description": "The action to perform"},
                     "id": {"type": "string", "description": "Ticket id (for view/update/move/comment/assign_ai/stop_ai/delete). Copy it EXACTLY as shown by list (8-char form) or view/create (full id) — any unique prefix of the full id works, but never guess or retype ids from memory."},
@@ -639,8 +640,10 @@ FUNCTION_TOOL_SCHEMAS = [
                     "group": {"type": "string", "description": "Group (project) name. For create/update/set_group: assign the ticket to this group — an unknown group is created automatically; pass '' on set_group/update to ungroup. For list: show only this group's tickets. The AI pipeline works inside the group's workspace subfolder."},
                     "name": {"type": "string", "description": "Group name (for create_group/update_group/delete_group)"},
                     "new_name": {"type": "string", "description": "For update_group: rename the group (its tickets follow automatically)"},
-                    "folder": {"type": "string", "description": "For create_group/update_group: the group's subfolder inside the code workspace, relative (e.g. 'my-app' or 'clients/acme'). Defaults to a slug of the group name. The AI pipeline for this group's tickets is confined to this folder. '' means the whole workspace."},
-                    "color": {"type": "string", "description": "For create_group/update_group: chip color shown on the board (hex like '#8b5cf6')"}
+                    "workspace": {"type": "string", "description": "For create_group/update_group: an absolute directory that IS this group's workspace root (e.g. '/srv/projects/acme'), for groups living in their own checkout. Must be an existing, non-sensitive directory. '' falls back to the configured code workspace. Every ticket in the group is worked on here unless the ticket title says otherwise via '[workspace: /other/path]'."},
+                    "folder": {"type": "string", "description": "For create_group/update_group: the group's subfolder inside its workspace root (the group's 'workspace' if set, else the code workspace), relative (e.g. 'my-app' or 'clients/acme'). Defaults to a slug of the group name. The AI pipeline for this group's tickets is confined to this folder. '' means the workspace root itself."},
+                    "color": {"type": "string", "description": "For create_group/update_group: chip color shown on the board (hex like '#8b5cf6')"},
+                    "archived": {"type": "boolean", "description": "For list: show the archived tickets instead of the board columns."}
                 },
                 "required": ["action"]
             }
@@ -650,14 +653,15 @@ FUNCTION_TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "ticket_lookup",
-            "description": "READ-ONLY lookup of Kanban board tickets, for context. Without arguments it lists the whole board grouped by column (short ids + titles); with an id it returns one ticket in full detail — description, all comments, complete history, and linked origin/follow-up tickets. Use it when the ticket you are working on references earlier work you cannot see (e.g. 'the wrong package from the last ticket'). It can never create, move, comment on, or edit anything — for that use manage_tickets (if available).",
+            "description": "READ-ONLY lookup of Kanban board tickets, for context. Without arguments it lists the whole board grouped by column (short ids + titles); with an id it returns one ticket in full detail — description, all comments, complete history, and linked origin/follow-up tickets. Use it when the ticket you are working on references earlier work you cannot see (e.g. 'the wrong package from the last ticket'). Pass archived=true to list the archive instead — archived tickets are hidden from the five columns but keep all their data and stay fully readable by id. It can never create, move, comment on, or edit anything — for that use manage_tickets (if available).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "id": {"type": "string", "description": "Ticket id or any unique prefix (the 8-char form shown by the list is fine). Omit to list the whole board."},
                     "status": {"type": "string", "enum": ["New", "Ready", "Working", "Reviewable", "Done"],
                                "description": "For the list: only tickets in this column."},
-                    "group": {"type": "string", "description": "For the list: only tickets of this group/project."}
+                    "group": {"type": "string", "description": "For the list: only tickets of this group/project."},
+                    "archived": {"type": "boolean", "description": "For the list: show archived tickets instead of the board columns."}
                 },
                 "required": []
             }
@@ -1338,6 +1342,47 @@ def _repair_document_function_args(tool_type: str, arguments: str) -> Optional[d
         content = _decode_loose_json_string(raw[first_quote + 1:last_quote])
         return {"content": content}
     return None
+
+
+# Why a native function call could not be converted into an executable block.
+# The agent loop needs the REASON, not just the failure: "your arguments were
+# cut off, retry in smaller pieces" is useless advice for a tool that does not
+# exist, and a model told that will keep re-emitting the same impossible call
+# until the loop gives up and passes the round off as a finished answer.
+NATIVE_CALL_OK = "ok"
+NATIVE_CALL_UNKNOWN_TOOL = "unknown_tool"
+NATIVE_CALL_BAD_ARGUMENTS = "bad_arguments"
+NATIVE_CALL_MISSING_ARGUMENTS = "missing_arguments"
+
+
+def native_call_reject_reason(name: str, arguments) -> str:
+    """Classify why ``function_call_to_tool_block`` would reject this call.
+
+    Mirrors that function's rejection paths in the same order. Returns
+    ``NATIVE_CALL_OK`` when the call converts fine.
+    """
+    tool_type = _TOOL_NAME_MAP.get(name, name)
+    try:
+        if not arguments or (isinstance(arguments, str) and not arguments.strip()):
+            args = {}
+        else:
+            args = json.loads(arguments) if isinstance(arguments, str) else arguments
+    except (json.JSONDecodeError, TypeError):
+        if _repair_document_function_args(tool_type, arguments) is None:
+            return NATIVE_CALL_BAD_ARGUMENTS
+        args = {}
+    if not isinstance(args, dict):
+        if tool_type.startswith("mcp__") or name in BUILTIN_EMAIL_TOOLS:
+            return NATIVE_CALL_BAD_ARGUMENTS
+        args = {}
+    required_args = _REQUIRED_NATIVE_TOOL_ARGS.get(tool_type)
+    if required_args and not any(str(args.get(key) or "").strip() for key in required_args):
+        return NATIVE_CALL_MISSING_ARGUMENTS
+    if tool_type.startswith("mcp__") or name in BUILTIN_EMAIL_TOOLS:
+        return NATIVE_CALL_OK
+    if tool_type not in TOOL_TAGS:
+        return NATIVE_CALL_UNKNOWN_TOOL
+    return NATIVE_CALL_OK
 
 
 def function_call_to_tool_block(name: str, arguments: str) -> Optional[ToolBlock]:

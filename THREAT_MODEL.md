@@ -32,6 +32,8 @@ Odysseus is designed for **trusted users on a private network**, not public expo
 | Settings | ✓ | ✗ |
 | Browser VS Code (`/vscode`) | ✓ | ✗ |
 
+The admin Shell panel and `/api/shell/*` run as the app user, which has passwordless sudo inside the Docker container (docker/entrypoint.sh writes /etc/sudoers.d/odysseus). Admin shell access is therefore root-equivalent inside the container by design; it is not a privilege-escalation boundary.
+
 Non-admin defaults are in `core/auth.py:DEFAULT_PRIVILEGES`. Tool enforcement is in `src/tool_security.py:NON_ADMIN_BLOCKED_TOOLS`. Any tool whose name starts with `mcp__` is also blocked for non-admins. Admins always get full access regardless of stored privilege values.
 
 ## Authentication

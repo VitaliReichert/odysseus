@@ -19,6 +19,7 @@ FROM python:3.14-slim
 # nodejs/npm provide npx for the optional built-in Browser MCP server.
 # gosu lets the entrypoint drop privileges cleanly so signals still reach
 # uvicorn directly (no extra shell layer like `su`/`sudo` would add).
+# sudo gives the app user passwordless root inside the container, so the admin Shell panel can apt-get install (see docker/entrypoint.sh).
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     cmake \
@@ -29,6 +30,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     tmux \
     openssh-client \
     gosu \
+    sudo \
     libgl1 \
     libglib2.0-0t64 \
     libxcb1 \

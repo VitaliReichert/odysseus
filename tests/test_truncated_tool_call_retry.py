@@ -86,11 +86,17 @@ def test_truncated_retries_are_capped(monkeypatch):
     exec_calls = []
     _patch_common(monkeypatch, exec_calls)
     # Every round truncates: 1 initial + _MAX_TRUNCATED_RETRIES retries, then
-    # the run ends instead of burning all max_rounds on identical failures.
+    # ONE tool-less round to make the model state its conclusion, instead of
+    # burning all max_rounds on identical failures. The run must not simply
+    # stop after the retries either — a round whose only content is a call
+    # that never ran is a preamble, and accepting it as the final answer is
+    # how a stage ends up with no usable output at all.
     always = {i: _TRUNCATED for i in range(1, 10)}
     seen, n_calls = _run_loop(monkeypatch, always, max_rounds=8)
     assert exec_calls == []
-    assert n_calls == 3  # 1 + 2 retries, NOT 8
+    assert n_calls == 4  # 1 + 2 retries + 1 forced answer, NOT 8
+    final_round = " ".join(str(m.get("content")) for m in seen[3])
+    assert "no further tool calls" in final_round
 
 
 def test_pipeline_passes_output_budget(monkeypatch):

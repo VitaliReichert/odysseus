@@ -34,6 +34,9 @@ from src.agent_tools import (
     set_active_document,
     set_active_model,
     function_call_to_tool_block,
+    native_call_reject_reason,
+    NATIVE_CALL_UNKNOWN_TOOL,
+    NATIVE_CALL_MISSING_ARGUMENTS,
     FUNCTION_TOOL_SCHEMAS,
     TOOL_TAGS,
     ToolBlock,
@@ -2404,14 +2407,29 @@ def _compact_stale_tool_results(messages: List[Dict]) -> int:
     newest _COMPACT_PROTECT_RECENT down to a stub; the model can always re-run
     a tool if it really needs the full output again.
 
-    Runs as a one-shot sweep (not per-round nibbling) so the prompt-cache
-    prefix is invalidated once per threshold crossing, not continuously.
-    Returns the number of characters removed.
+    A sweep is NOT free: it rewrites messages in the middle of the history, so
+    the Anthropic prompt-cache prefix (a rolling breakpoint on the last message
+    — see ``_build_anthropic_payload``) no longer matches and the next round
+    re-writes the whole transcript at 1.25x input instead of re-reading it at
+    0.1x. Only system + tool schemas still hit. Crossing the threshold is
+    therefore not on its own a reason to sweep: the trim has to save enough to
+    earn the re-prefill back over the rounds that remain, so the sweep is gated
+    on AGENT_HISTORY_COMPACT_MIN_GAIN_CHARS. That gate also supplies the
+    hysteresis the threshold alone lacks — a bare threshold check re-fires every
+    time a new tool result nudges the transcript back over the line, sweeping
+    every few rounds for a few thousand chars each and paying a full cache miss
+    every time. Past AGENT_HISTORY_COMPACT_FORCE_FACTOR x the budget the gate is
+    bypassed, so an oversized transcript is still cut back.
+
+    Returns the number of characters removed (0 when nothing was swept).
     """
-    from src.constants import AGENT_HISTORY_COMPACT_CHARS
+    from src.constants import (AGENT_HISTORY_COMPACT_CHARS,
+                               AGENT_HISTORY_COMPACT_FORCE_FACTOR,
+                               AGENT_HISTORY_COMPACT_MIN_GAIN_CHARS)
     if AGENT_HISTORY_COMPACT_CHARS <= 0:
         return 0
-    if _history_char_size(messages) <= AGENT_HISTORY_COMPACT_CHARS:
+    size = _history_char_size(messages)
+    if size <= AGENT_HISTORY_COMPACT_CHARS:
         return 0
     tool_idxs = []
     for i, m in enumerate(messages):
@@ -2423,6 +2441,10 @@ def _compact_stale_tool_results(messages: List[Dict]) -> int:
             meta = m.get("metadata") or {}
             if meta.get("trusted") is False and meta.get("source") == "tool execution results":
                 tool_idxs.append(i)
+    # Plan the sweep before mutating anything: the payoff gate below needs to
+    # know what it would save, and a gated-off sweep must leave history byte-
+    # identical or it invalidates the cache for no gain at all.
+    planned = []
     saved = 0
     for i in tool_idxs[:-_COMPACT_PROTECT_RECENT]:
         c = messages[i].get("content")
@@ -2431,11 +2453,23 @@ def _compact_stale_tool_results(messages: List[Dict]) -> int:
         # Fenced-mode outputs live inside an untrusted-data sandbox block —
         # keep the closing guard so the block still reads as properly closed.
         tail = "\n" + GUARD_CLOSE if c.rstrip().endswith(GUARD_CLOSE) else ""
-        messages[i] = {**messages[i],
-                       "content": c[:_COMPACT_KEEP_CHARS].rstrip() + "\n" + _COMPACT_MARKER + tail}
-        saved += len(c) - len(messages[i]["content"])
-    if saved:
-        logger.info("[agent] history compaction trimmed %d chars of stale tool output", saved)
+        stub = c[:_COMPACT_KEEP_CHARS].rstrip() + "\n" + _COMPACT_MARKER + tail
+        planned.append((i, stub))
+        saved += len(c) - len(stub)
+    if not saved:
+        return 0
+    forced = size > AGENT_HISTORY_COMPACT_CHARS * AGENT_HISTORY_COMPACT_FORCE_FACTOR
+    if (AGENT_HISTORY_COMPACT_MIN_GAIN_CHARS > 0
+            and saved < AGENT_HISTORY_COMPACT_MIN_GAIN_CHARS and not forced):
+        logger.debug(
+            "[agent] history compaction skipped: would trim only %d chars "
+            "(floor %d) — not worth invalidating the prompt cache",
+            saved, AGENT_HISTORY_COMPACT_MIN_GAIN_CHARS)
+        return 0
+    for i, stub in planned:
+        messages[i] = {**messages[i], "content": stub}
+    logger.info("[agent] history compaction trimmed %d chars of stale tool output "
+                "(history %d chars%s)", saved, size, ", forced" if forced else "")
     return saved
 
 
@@ -3412,6 +3446,12 @@ async def stream_agent_loop(
     # run instead of burning every remaining round on identical truncations.
     _truncated_call_retries = 0
     _MAX_TRUNCATED_RETRIES = 2
+    # Same shape, different cause: the model called a tool that is not
+    # registered for execution. Retrying is only worth it because the note
+    # tells it the tool does not exist and names the ones that do — without
+    # that it would re-emit the identical call every round.
+    _unknown_tool_retries = 0
+    _MAX_UNKNOWN_TOOL_RETRIES = 2
 
     # "I said I would, then didn't" detector. The pattern that breaks debug
     # loops on weak models (deepseek-v4-flash mid-2026): the model writes
@@ -3773,32 +3813,104 @@ async def stream_agent_loop(
             allow_fenced_for_api=_ody_doc_finetune_mode,
         )
 
-        # The model DID act, but every native call failed to convert — its
-        # arguments JSON was cut off when the round hit max_tokens. Ending the
+        # The model DID act, but every native call failed to convert. Ending the
         # run here would silently drop the action (the ticket coder "completed"
         # three times while its truncated write_file never created the file).
-        # Feed the failure back and let the model redo the action in smaller
-        # pieces; the tool_use block is deliberately NOT echoed into history
-        # (a dangling/unparseable call breaks the next provider request).
-        if (native_tool_calls and not tool_blocks and not _force_answer
-                and _truncated_call_retries < _MAX_TRUNCATED_RETRIES):
-            _truncated_call_retries += 1
-            _names = ", ".join(sorted({tc.get("name", "?") for tc in native_tool_calls}))
-            logger.warning(
-                f"[agent] round {round_num}: native call(s) [{_names}] failed to convert "
-                f"(arguments truncated, likely max_tokens) — asking the model to retry in "
-                f"smaller pieces (attempt {_truncated_call_retries}/{_MAX_TRUNCATED_RETRIES})")
-            if round_response.strip():
-                messages.append({"role": "assistant", "content": round_response})
-            messages.append({
-                "role": "user",
-                "content": (
-                    f"SYSTEM NOTE: your {_names} tool call was CUT OFF by the output token "
-                    "limit before its arguments were complete — it was NOT executed; nothing "
+        # Feed the failure back — but feed back the REAL reason: telling a model
+        # its call was "cut off, retry in smaller pieces" when the tool simply
+        # isn't registered makes it re-emit the identical call until the retries
+        # run out (the ticket Reviewer's first move is ticket_lookup, so its
+        # whole run died on round 1 and the ticket was parked with no review).
+        # The tool_use block is deliberately NOT echoed into history — a
+        # dangling/unparseable call breaks the next provider request.
+        if native_tool_calls and not tool_blocks and not _force_answer:
+            _reasons: Dict[str, str] = {}
+            for _tc in native_tool_calls:
+                _n = _tc.get("name", "?")
+                if _n not in _reasons:
+                    _reasons[_n] = native_call_reject_reason(_n, _tc.get("arguments", "{}"))
+            _unknown = sorted(n for n, r in _reasons.items() if r == NATIVE_CALL_UNKNOWN_TOOL)
+            _incomplete = sorted(n for n, r in _reasons.items()
+                                 if r == NATIVE_CALL_MISSING_ARGUMENTS)
+            _malformed = sorted(n for n, r in _reasons.items()
+                                if r not in (NATIVE_CALL_UNKNOWN_TOOL, NATIVE_CALL_MISSING_ARGUMENTS))
+            _names = ", ".join(sorted(_reasons))
+            _note = ""
+            if _unknown and _unknown_tool_retries < _MAX_UNKNOWN_TOOL_RETRIES:
+                _unknown_tool_retries += 1
+                _available = sorted({
+                    s.get("function", {}).get("name")
+                    for s in (all_tool_schemas or [])
+                    if s.get("function", {}).get("name")
+                })
+                logger.warning(
+                    f"[agent] round {round_num}: native call(s) [{', '.join(_unknown)}] name a tool "
+                    f"that is not registered for execution — telling the model it does not exist "
+                    f"(attempt {_unknown_tool_retries}/{_MAX_UNKNOWN_TOOL_RETRIES})")
+                _note = (
+                    f"SYSTEM NOTE: the tool(s) you just called — {', '.join(_unknown)} — are NOT "
+                    "available in this run and were NOT executed; nothing happened. Do not call "
+                    "them again."
+                    + (f" The tools you can actually call are: {', '.join(_available)}."
+                       if _available else "")
+                    + " Continue using one of those, or, if you already have what you need, write "
+                      "your final answer now."
+                )
+            elif _incomplete and _truncated_call_retries < _MAX_TRUNCATED_RETRIES:
+                # Well-formed JSON, but the argument the tool cannot work
+                # without (path / url / query) came through empty. Nothing to
+                # split into smaller pieces — it just has to be filled in.
+                _truncated_call_retries += 1
+                logger.warning(
+                    f"[agent] round {round_num}: native call(s) [{', '.join(_incomplete)}] arrived "
+                    f"without their required argument(s) — asking the model to re-issue them "
+                    f"(attempt {_truncated_call_retries}/{_MAX_TRUNCATED_RETRIES})")
+                _note = (
+                    f"SYSTEM NOTE: your {', '.join(_incomplete)} tool call arrived WITHOUT the "
+                    "argument it cannot run without (e.g. the path for a file tool, the url for a "
+                    "fetch, the query for a search), so it was NOT executed and nothing happened. "
+                    "Re-issue the call with that argument filled in. Do not apologize or explain."
+                )
+            elif _malformed and _truncated_call_retries < _MAX_TRUNCATED_RETRIES:
+                _truncated_call_retries += 1
+                logger.warning(
+                    f"[agent] round {round_num}: native call(s) [{', '.join(_malformed)}] failed to "
+                    f"convert (arguments truncated, likely max_tokens) — asking the model to retry "
+                    f"in smaller pieces (attempt {_truncated_call_retries}/{_MAX_TRUNCATED_RETRIES})")
+                _note = (
+                    f"SYSTEM NOTE: your {', '.join(_malformed)} tool call was CUT OFF by the output "
+                    "token limit before its arguments were complete — it was NOT executed; nothing "
                     "was written or run. Redo the action now in SMALLER steps that each fit "
                     "the limit: e.g. write_file with the first portion of the content, then "
                     "append the remaining portions in separate edit_file/bash-append calls. "
                     "Do not apologize or explain — just emit the smaller tool calls."
+                )
+            if _note:
+                if round_response.strip():
+                    messages.append({"role": "assistant", "content": round_response})
+                messages.append({"role": "user", "content": _note})
+                yield f'data: {json.dumps({"type": "agent_step", "round": round_num + 1})}\n\n'
+                continue
+            # Out of retries and still no executable call. The text of such a
+            # round is a PREAMBLE to an action that never ran ("I'll start by
+            # orienting myself in the workspace."), so accepting it as the
+            # final answer is how a dead tool turns into a stage that produced
+            # nothing usable. Force one tool-less round instead: the model must
+            # conclude from what it actually gathered.
+            logger.warning(
+                f"[agent] round {round_num}: native call(s) [{_names}] still unusable after "
+                f"retries — forcing a tool-less final answer round")
+            _force_answer = True
+            if round_response.strip():
+                messages.append({"role": "assistant", "content": round_response})
+            messages.append({
+                "role": "system",
+                "content": (
+                    f"SYSTEM NOTE: your {_names} tool call(s) could not be executed and no further "
+                    "tool calls will run in this turn. Do not attempt any more of them. Write your "
+                    "final answer NOW, in the exact output format you were given, using only what "
+                    "you have already gathered. If something could not be verified, say so plainly "
+                    "in the answer rather than leaving the answer out."
                 ),
             })
             yield f'data: {json.dumps({"type": "agent_step", "round": round_num + 1})}\n\n'
@@ -4026,8 +4138,13 @@ async def stream_agent_loop(
             # promise: short response (<400 chars), no fenced code/answer,
             # and an action-intent phrase was matched. Long answers that
             # happen to contain "let me know" are not stalls.
+            # Never on a force-answer round: tools were deliberately withheld
+            # that round, so "you announced an action but didn't call the tool"
+            # is both false and unfollowable — it demands a call the model has
+            # no schemas for, and burns the remaining rounds doing it.
             _looks_like_promise = (
                 not guide_only
+                and not _force_answer
                 and _intent_match is not None
                 and len(_intent_text) < 400
                 and "```" not in _intent_text

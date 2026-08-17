@@ -207,6 +207,144 @@ async def test_subprocess_cwd_is_workspace_e2e(ws, admin):
     assert os.path.realpath(r["output"].strip()) == os.path.realpath(ws)
 
 
+# ── the agent SPAWNS in the group's path (no `cd` needed) ───────────────
+# A group's configured path is the workspace the pipeline binds for that
+# ticket, so an agent must already be standing in it: its first command, and
+# every later command of the same session, runs there.
+
+_SPAWN_TEST_GROUPS: list = []
+
+
+@pytest.fixture(autouse=True)
+def _drop_spawn_test_groups():
+    """Remove any group these tests created, so nothing leaks into the shared
+    DB other suites read."""
+    yield
+    if not _SPAWN_TEST_GROUPS:
+        return
+    from core.database import SessionLocal, TicketGroup
+    db = SessionLocal()
+    try:
+        db.query(TicketGroup).filter(TicketGroup.name.in_(_SPAWN_TEST_GROUPS)).delete(
+            synchronize_session=False)
+        db.commit()
+    finally:
+        db.close()
+        _SPAWN_TEST_GROUPS.clear()
+
+
+def _group_ws(tmp_path, name, path):
+    """Create a ticket group whose configured path is ``path`` and return the
+    workspace the pipeline resolves for a ticket in it."""
+    import core.database as cdb
+    from core.database import SessionLocal, TicketGroup
+    from routes.ticket_routes import _ensure_group
+    import src.ticket_pipeline as tp
+
+    cdb.Base.metadata.create_all(cdb.engine)
+    _SPAWN_TEST_GROUPS.append(name)
+    db = SessionLocal()
+    try:
+        db.query(TicketGroup).filter(TicketGroup.name == name).delete()
+        db.commit()
+        g = _ensure_group(db, None, name)
+        g.workspace = path or None
+        g.folder = ""
+        db.commit()
+    finally:
+        db.close()
+    base = tmp_path / "shared-coder-ws"
+    base.mkdir(exist_ok=True)
+    return tp._group_workspace(str(base), None, name), str(base)
+
+
+@pytest.mark.asyncio
+async def test_agent_spawns_in_the_group_path(tmp_path, admin):
+    """`pwd` as the very first command prints the group's configured path, and
+    a relative `ls` lists that directory — no `cd` anywhere."""
+    proj = tmp_path / "odysseus"
+    proj.mkdir()
+    (proj / "marker.txt").write_text("x")
+    workspace, _ = _group_ws(tmp_path, "SpawnGroup", str(proj))
+    assert workspace == str(proj)
+
+    _, first = await execute_tool_block(_block("bash", "pwd"), owner="a", workspace=workspace)
+    assert first["exit_code"] == 0
+    assert os.path.realpath(first["output"].strip()) == os.path.realpath(proj)
+
+    _, listing = await execute_tool_block(_block("bash", "ls"), owner="a", workspace=workspace)
+    assert "marker.txt" in listing["output"]
+
+    # Persists for later commands of the same session, not just the first.
+    _, second = await execute_tool_block(_block("bash", "pwd"), owner="a", workspace=workspace)
+    assert os.path.realpath(second["output"].strip()) == os.path.realpath(proj)
+
+    # What the agent is TOLD matches where it really is (env + get_workspace).
+    _, env = await execute_tool_block(
+        _block("python", "import os; print(os.environ['PWD'])"), owner="a", workspace=workspace)
+    assert os.path.realpath(env["output"].strip()) == os.path.realpath(proj)
+    _, told = await execute_tool_block(_block("get_workspace", ""), owner="a", workspace=workspace)
+    assert told["output"].startswith(str(proj))
+
+
+@pytest.mark.asyncio
+async def test_two_groups_spawn_in_their_own_paths(tmp_path, admin):
+    a_dir = tmp_path / "alpha"; a_dir.mkdir()
+    b_dir = tmp_path / "beta"; b_dir.mkdir()
+    ws_a, _ = _group_ws(tmp_path, "GroupAlpha", str(a_dir))
+    ws_b, _ = _group_ws(tmp_path, "GroupBeta", str(b_dir))
+
+    _, ra = await execute_tool_block(_block("bash", "pwd"), owner="a", workspace=ws_a)
+    _, rb = await execute_tool_block(_block("bash", "pwd"), owner="a", workspace=ws_b)
+    assert os.path.realpath(ra["output"].strip()) == os.path.realpath(a_dir)
+    assert os.path.realpath(rb["output"].strip()) == os.path.realpath(b_dir)
+
+
+@pytest.mark.asyncio
+async def test_group_without_a_path_falls_back_to_the_default_workdir(tmp_path, admin):
+    """No path configured on the group: the agent still spawns, in the previous
+    default working directory, and nothing is raised."""
+    workspace, base = _group_ws(tmp_path, "PathlessGroup", None)
+    assert workspace == base          # the shared coder workspace, unchanged
+
+    # And with no workspace bound at all the spawn still works, in the default.
+    _, r = await execute_tool_block(_block("bash", "pwd"), owner="a", workspace=None)
+    assert r["exit_code"] == 0
+    assert os.path.realpath(r["output"].strip()) == os.path.realpath(_AGENT_WORKDIR)
+
+
+@pytest.mark.asyncio
+async def test_missing_group_path_logs_and_falls_back(tmp_path, admin, caplog):
+    """A group whose configured path no longer exists must not dead-end: the
+    resolution falls back to the default workspace and names the path, and the
+    spawn itself is hardened the same way if the path vanishes mid-session."""
+    gone_group = str(tmp_path / "deleted-checkout")
+    with caplog.at_level("ERROR"):
+        workspace, base = _group_ws(tmp_path, "GoneGroup", gone_group)
+    # Resolution does not return None (which would abort the run before the
+    # agent spawns) — it yields the previous default and logs the path.
+    assert workspace == base
+    assert any(gone_group in rec.getMessage() for rec in caplog.records)
+
+    _, spawned = await execute_tool_block(_block("bash", "pwd"), owner="a", workspace=workspace)
+    assert spawned["exit_code"] == 0
+    assert os.path.realpath(spawned["output"].strip()) == os.path.realpath(base)
+
+    # And the spawn site itself still copes if the bound dir disappears later.
+    caplog.clear()
+    gone = str(tmp_path / "deleted-project")
+    with caplog.at_level("ERROR"):
+        _, r = await execute_tool_block(_block("bash", "pwd"), owner="a", workspace=gone)
+    assert r["exit_code"] == 0
+    assert "error" not in r
+    assert os.path.realpath(r["output"].strip()) == os.path.realpath(_AGENT_WORKDIR)
+    assert any(gone in rec.getMessage() for rec in caplog.records)
+
+    # The agent is told the truth about where it is.
+    _, told = await execute_tool_block(_block("get_workspace", ""), owner="a", workspace=gone)
+    assert told["output"].startswith(_AGENT_WORKDIR)
+
+
 # ── get_workspace tool ──────────────────────────────────────────────────
 
 @pytest.mark.asyncio

@@ -487,9 +487,20 @@ class GetWorkspaceTool:
     """Report the active workspace folder (no args). File tools are confined to
     it; the shell starts there (cwd) but is NOT sandboxed."""
     async def execute(self, content: str, ctx: dict) -> dict:
-        from src.tool_execution import get_active_workspace
+        from src.tool_execution import agent_cwd, get_active_workspace
         ws = get_active_workspace()
         if ws:
+            # What we tell the agent has to be where it actually spawns: if the
+            # configured path is missing, the shell falls back (see agent_cwd)
+            # and reporting the configured path would be a lie it acts on.
+            cwd = agent_cwd()
+            if os.path.realpath(cwd) != os.path.realpath(ws):
+                return {
+                    "output": f"{cwd}\n(The configured workspace {ws} is not an existing "
+                              f"directory, so the shell starts in {cwd} instead. Report this "
+                              f"rather than trying to work around it.)",
+                    "exit_code": 0,
+                }
             return {
                 "output": f"{ws}\n(File tools are confined to this folder; the shell starts "
                           f"here but is not sandboxed and can reach outside it.)",

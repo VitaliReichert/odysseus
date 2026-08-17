@@ -453,7 +453,7 @@ def _normalize_legacy_remote_tmux_exec(command: str) -> str:
 async def _create_shell(command: str, **kwargs):
     """Spawn a shell subprocess for `command`.
 
-    POSIX: /bin/sh via create_subprocess_shell (unchanged behaviour).
+    POSIX: bash via create_subprocess_exec when available, /bin/sh otherwise.
     Windows: prefer a real bash (Git Bash/WSL) so bash-syntax commands behave
     the same as on Linux; fall back to cmd.exe when no bash is installed.
     Powershell commands are executed directly via cmd.exe /c to avoid quoting
@@ -469,6 +469,12 @@ async def _create_shell(command: str, **kwargs):
         bash = find_bash()
         if bash:
             return await asyncio.create_subprocess_exec(bash, "-c", command, **kwargs)
+        return await asyncio.create_subprocess_shell(command, **kwargs)
+    # POSIX: /bin/sh is dash on Debian, so bash-only syntax ([[ ]], arrays,
+    # source, ${BASH_VERSION}) would fail. Prefer a real bash when present.
+    bash = find_bash()
+    if bash:
+        return await asyncio.create_subprocess_exec(bash, "-c", command, **kwargs)
     return await asyncio.create_subprocess_shell(command, **kwargs)
 
 
@@ -519,7 +525,7 @@ async def _generate_pty(cmd: str, timeout: int, request: Request):
     flags = fcntl.fcntl(master_fd, fcntl.F_GETFL)
     fcntl.fcntl(master_fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
 
-    proc = await asyncio.create_subprocess_shell(
+    proc = await _create_shell(
         cmd,
         stdin=slave_fd,
         stdout=slave_fd,

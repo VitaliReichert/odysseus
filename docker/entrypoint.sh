@@ -29,6 +29,17 @@ fi
 ODY_USER="$(getent passwd "$PUID" | cut -d: -f1)"
 [ -z "$ODY_USER" ] && ODY_USER=odysseus
 
+# Passwordless sudo for the app user. The container starts as root but drops
+# to PUID/PGID via gosu, so without this the admin Shell panel (and any
+# in-container terminal) cannot install system packages at all. Admin-gated
+# shell access is already root-equivalent by design (see THREAT_MODEL.md).
+if command -v sudo >/dev/null 2>&1; then
+    mkdir -p /etc/sudoers.d
+    printf '%s ALL=(ALL) NOPASSWD: ALL\n' "$ODY_USER" > /etc/sudoers.d/odysseus
+    chmod 0440 /etc/sudoers.d/odysseus
+    chown root:root /etc/sudoers.d/odysseus
+fi
+
 # Docker-socket group plumbing for the explicit host-Docker overlay. When
 # opted in, the socket is owned by root:<host docker gid>. Add the app user
 # to that group and later call gosu by username so supplementary groups are

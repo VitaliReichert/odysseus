@@ -64,6 +64,10 @@ class CreateUserRequest(BaseModel):
     username: str
     password: str
     is_admin: bool = False
+    # When true, the new account gets copies of the creating admin's model
+    # endpoints / provider credentials and their default model settings.
+    # Absent (older clients) == False, i.e. the pre-existing behaviour.
+    shareConfiguration: bool = False
 
 
 class DeleteUserRequest(BaseModel):
@@ -290,7 +294,25 @@ def setup_auth_routes(auth_manager: AuthManager) -> APIRouter:
         ok = auth_manager.create_user(body.username, body.password, body.is_admin)
         if not ok:
             raise HTTPException(409, "Username already taken")
-        return {"ok": True}
+        if not body.shareConfiguration:
+            return {"ok": True}
+        # Hand the new account the caller's AI connections + defaults. Must be
+        # all-or-nothing: on failure undo the account so no half-configured
+        # user is left behind.
+        from src.config_sharing import share_configuration, ConfigurationShareError
+        try:
+            share_configuration(user, body.username)
+        except ConfigurationShareError as exc:
+            try:
+                auth_manager.delete_user(body.username, user)
+            except Exception:
+                logger.exception(
+                    "Rollback of user '%s' after a failed configuration share failed",
+                    body.username,
+                )
+            raise HTTPException(500, str(exc))
+        # Counts only — never credential values.
+        return {"ok": True, "shared_configuration": True}
 
     @router.put("/users/{username}/privileges")
     async def update_user_privileges(username: str, request: Request):
