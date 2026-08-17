@@ -39,6 +39,7 @@ def _patch_common(monkeypatch, exec_calls):
         exec_calls.append(block)
         return ("bash", {"output": "ok", "exit_code": 0})
     monkeypatch.setattr(al, "execute_tool_block", _fake_exec, raising=False)
+    monkeypatch.setattr(al, "blocked_tools_for_owner", lambda *_a, **_k: set(), raising=False)
 
 
 def _run_loop(monkeypatch, rounds, max_rounds=6):

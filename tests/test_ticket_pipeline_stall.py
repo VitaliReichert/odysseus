@@ -114,6 +114,7 @@ def test_hung_tool_is_killed_and_the_agent_keeps_going(monkeypatch):
     monkeypatch.setattr(al, "get_mcp_manager", lambda: None, raising=False)
     monkeypatch.setattr(al, "estimate_tokens", lambda *a, **k: 10, raising=False)
     monkeypatch.setattr(al, "execute_tool_block", _never_returns, raising=False)
+    monkeypatch.setattr(al, "blocked_tools_for_owner", lambda *_a, **_k: set(), raising=False)
 
     calls = [{"name": "bash", "arguments": json.dumps({"command": "python -m pytest tests/"})}]
 
@@ -163,6 +164,7 @@ def test_no_tool_timeout_by_default(monkeypatch):
     monkeypatch.setattr(al, "get_mcp_manager", lambda: None, raising=False)
     monkeypatch.setattr(al, "estimate_tokens", lambda *a, **k: 10, raising=False)
     monkeypatch.setattr(al, "execute_tool_block", _slow_but_finishes, raising=False)
+    monkeypatch.setattr(al, "blocked_tools_for_owner", lambda *_a, **_k: set(), raising=False)
 
     calls = [{"name": "bash", "arguments": json.dumps({"command": "ls"})}]
     rounds = {"n": 0}

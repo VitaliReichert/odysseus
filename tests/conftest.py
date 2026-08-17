@@ -105,3 +105,64 @@ def pytest_collection_modifyitems(config, items):
         path = getattr(item, "path", None) or item.fspath
         for marker_name in markers_for_path(path):
             item.add_marker(getattr(pytest.mark, marker_name))
+
+
+# Modules written against upstream's fail-closed external-context gate. This
+# fork ships the gate OFF (see src.tool_capabilities.external_context_gate_enabled),
+# so these would all fail on the shipped default — but deleting ~80 real
+# assertions would leave the gate untested the day it is switched back on.
+# Enable it for exactly these modules; everything else runs the shipped default.
+_GATE_ENFORCING_MODULES = frozenset({
+    "test_external_context_tool_gate",
+})
+
+
+def _module_basename(request) -> str:
+    module = getattr(request, "module", None)
+    name = getattr(module, "__name__", "") or ""
+    return name.rsplit(".", 1)[-1]
+
+
+import pytest as _pytest_for_gate_fixture
+
+
+@_pytest_for_gate_fixture.fixture(autouse=True)
+def _external_context_gate_env(request, tmp_path_factory):
+    """Pin ODYSSEUS_EXTERNAL_CONTEXT_GATE per module.
+
+    Explicit in both directions so an inherited value from the surrounding
+    process cannot silently decide whether the gate enforces during a run.
+
+    The gate modules also get an EMPTY data dir. Installed skills are injected
+    into every agent run wrapped as untrusted context with
+    ``tool_gate_untrusted``, which arms the gate before the first tool call —
+    so on a checkout with populated ``data/skills`` these tests measure the
+    developer's skill library rather than the gate. Upstream only passes them
+    because its CI checkout has no skills.
+
+    Deliberately does NOT use ``monkeypatch``: an autouse conftest fixture that
+    requests it makes monkeypatch set up before every module-level autouse
+    fixture, which flips teardown order and lets env restoration run after
+    module fixtures that reload config on teardown (see
+    tests/test_upload_limits_centralized.py).
+    """
+    import os as _os
+
+    import src.constants as _constants
+
+    key = "ODYSSEUS_EXTERNAL_CONTEXT_GATE"
+    previous = _os.environ.get(key)
+    previous_data_dir = _constants.DATA_DIR
+    if _module_basename(request) in _GATE_ENFORCING_MODULES:
+        _os.environ[key] = "on"
+        _constants.DATA_DIR = str(tmp_path_factory.mktemp("gate_data_dir"))
+    else:
+        _os.environ.pop(key, None)
+    try:
+        yield
+    finally:
+        if previous is None:
+            _os.environ.pop(key, None)
+        else:
+            _os.environ[key] = previous
+        _constants.DATA_DIR = previous_data_dir
