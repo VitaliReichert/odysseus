@@ -167,6 +167,13 @@ KNOWN_CONTEXT_WINDOWS = {
     'deepseek-r1': 64000,
     'deepseek-v3': 64000,
     'deepseek-v2': 64000,
+    # Family floor, same contract as the 'claude-' one below: deliberately last
+    # and deliberately the SMALLEST listed DeepSeek window, so every entry above
+    # still wins the longest-key match. Without it an unlisted id (deepseek-v4-*)
+    # came back unproven — api.deepseek.com answers the /models probe with 401,
+    # so there is no catalog to read either — and the agent budget collapsed to
+    # the 6000 default, soft-trimming every ticket-pipeline stage prompt to ~3.9K.
+    'deepseek-': 64000,
 
     # --- Google ---
     'gemini-2.5-pro': 1048576,

@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Dict, Any
 from core.platform_compat import IS_APPLE_SILICON, which_tool
 from core.middleware import INTERNAL_TOOL_USER
+from src.owner_identity import auth_disabled
 from src.host_docker_access import (
     HOST_DOCKER_ACCESS_HINT,
     host_docker_access_enabled as _host_docker_access_enabled,
@@ -52,7 +53,9 @@ from core.platform_compat import (
 
 def _require_admin(request: Request):
     """Reject non-admin callers. Shell exec is admin-only — never expose to
-    regular users; that's RCE-after-signup."""
+    regular users; that's RCE-after-signup. Auth-disabled mode
+    (AUTH_ENABLED=false) is trusted single-user: the operator is
+    admin-equivalent — mirrors core.middleware.require_admin."""
     auth_manager = getattr(request.app.state, "auth_manager", None)
     if not auth_manager:
         # No auth at all — only safe in fully-trusted localhost dev mode
@@ -62,6 +65,10 @@ def _require_admin(request: Request):
     # internal token + loopback client before setting this marker, so
     # honour it here as admin-equivalent.
     if user == INTERNAL_TOOL_USER:
+        return
+    if auth_disabled():
+        # Trusted single-user mode (AUTH_ENABLED=false): the operator is
+        # admin-equivalent — mirrors core.middleware.require_admin.
         return
     if not user or user == "api":
         raise HTTPException(403, "Admin only")

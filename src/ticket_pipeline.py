@@ -60,6 +60,9 @@ MAX_SPEC_RETRIES = 1        # reviewer RESPEC bounces to the formulator at most 
                             # (each re-spec restarts the whole F->C->R chain, so keep it tight)
 CODER_EMPTY_RETRIES = 2     # extra coder attempts after an empty model response
 CODER_EMPTY_BACKOFF_S = 20.0  # wait before each empty-response retry (rides out rate-limit bursts)
+STAGE_TRANSPORT_RETRIES = 3  # in-run round retries when the provider stream drops mid-run
+STAGE_DIED_RETRIES = 1      # full stage re-runs after a run STILL died on a transport error
+STAGE_DIED_BACKOFF_S = 30.0  # wait before such a stage re-run (the outage just outlasted the in-run retries)
 CODER_CAP_CONTINUATIONS = 2  # extra coder runs after the agent loop hits its round cap
 # Handed back to a coder that ran out of rounds. It keeps its workspace, so the
 # job is to resume — not to restart and redo everything from scratch.
@@ -1427,6 +1430,11 @@ async def _run_agent(
     * ``usage`` — the loop's final token metrics (``tokens_in``/``tokens_out``
       plus prompt-cache traffic and the model), or None if no metrics event
       arrived (the grace-summary call is not counted — no usage is reported).
+      When the loop DIED on a transport/provider error (stream error after the
+      in-run transport retries), ``usage["died"]`` carries the failure reason —
+      the text then just stops wherever the connection did, and nothing in it
+      is a conclusion. The caller must not route on it (grading such a
+      cut-off review is how a half-verified ticket got a PASS).
     * ``exhausted`` — True when the loop stopped because it hit ``max_rounds``
       WHILE STILL WORKING. The agent emits ``rounds_exhausted`` for exactly
       this; ignoring it is how a coder that got cut off mid-verification was
@@ -1447,6 +1455,7 @@ async def _run_agent(
     tool_results: List[str] = []
     usage: Optional[Dict] = None
     exhausted = False
+    died: Optional[str] = None
 
     async with _model_sem:
         async for event_str in stream_agent_loop(
@@ -1466,6 +1475,9 @@ async def _run_agent(
             max_tokens=_STAGE_MAX_TOKENS,
             workload="background",
             tool_timeout=tool_timeout,
+            # Nobody is watching a stage run, so a provider blip must not end
+            # it: retry the dropped round in place (backoff inside the loop).
+            transport_retries=STAGE_TRANSPORT_RETRIES,
         ):
             if event_str.startswith("data: ") and not event_str.startswith("data: [DONE]"):
                 try:
@@ -1516,6 +1528,13 @@ async def _run_agent(
                         # the text distinguishes this from a finished run, so
                         # the flag is the only honest signal the caller gets.
                         exhausted = True
+                    elif data.get("type") == "agent_terminal":
+                        # The loop is about to die on a provider/request
+                        # failure (it emits this only when the run already has
+                        # content). The raw `event: error` chunk follows, but
+                        # this one carries the parsed reason.
+                        fail = (data.get("data") or {}).get("failure") or {}
+                        died = str(fail.get("message") or "provider/transport failure")
                     elif data.get("type") == "metrics":
                         md = data.get("data") or {}
                         try:
@@ -1539,8 +1558,30 @@ async def _run_agent(
                             usage = None
                 except (json.JSONDecodeError, KeyError):
                     pass
+            elif event_str.startswith("event: error"):
+                # The stream died. With no prior agent_terminal (a run that had
+                # produced nothing yet) this chunk is the only death notice.
+                if died is None:
+                    died = "provider/transport failure"
+                try:
+                    err_line = next(line[6:] for line in event_str.splitlines()
+                                    if line.startswith("data: "))
+                    err = json.loads(err_line)
+                    msg = str(err.get("error") or "").strip()
+                    status = err.get("status")
+                    died = (f"HTTP {status}: {msg}" if status else msg) or died
+                except (StopIteration, json.JSONDecodeError, TypeError):
+                    pass
 
-    if not full_text.strip():
+    if died:
+        # Surface the death in the usage dict: it lands in the stage comment's
+        # meta column (a died run used to be the one whose meta was silently
+        # NULL) and the routing loop keys off it to retry/park instead of
+        # treating the cut-off text as a finished stage.
+        usage = dict(usage or {})
+        usage["died"] = died
+
+    if not full_text.strip() and not died:
         if live:
             live.note("no text from the run — asking the model for a closing summary")
         try:
@@ -2260,6 +2301,7 @@ async def _drive(ticket_id: str, owner: Optional[str]) -> None:
     feedback = state.get("feedback")
     coder_empty_runs = 0
     coder_cap_runs = 0
+    died_runs = 0
 
     while stage:
         _update_state(ticket_id, owner, status="running", stage=stage)
@@ -2356,6 +2398,36 @@ async def _drive(ticket_id: str, owner: Optional[str]) -> None:
         # whose input tokens were billed all the same.
         _add_tokens(ticket_id, owner, usage)
         meta = {"stage": stage, **usage} if usage else None
+
+        # A run that DIED (provider outage that outlasted the loop's own
+        # transport retries) concluded nothing: its text stops wherever the
+        # connection did. Routing on it is how a review cut off two rounds
+        # before its verdict got graded into a PASS and the ticket into Done.
+        # Re-run the stage — the ticket column is unchanged, so this is safe
+        # for every stage — and if it dies again, park for a human.
+        if (usage or {}).get("died"):
+            died = usage["died"]
+            died_runs += 1
+            if died_runs <= STAGE_DIED_RETRIES:
+                _post_comment(ticket_id, "System",
+                              f"📡 The {name} run died on a transport error ({died}) — "
+                              f"retrying the stage in {STAGE_DIED_BACKOFF_S:.0f}s "
+                              f"(attempt {died_runs + 1}/{STAGE_DIED_RETRIES + 1}).",
+                              meta=meta)
+                await asyncio.sleep(STAGE_DIED_BACKOFF_S)
+                continue  # same stage, same feedback
+            _post_comment(
+                ticket_id, name,
+                f"⚠️ The {name} run died on a transport error ({died}) in all "
+                f"{STAGE_DIED_RETRIES + 1} attempts — nothing was inferred from its "
+                "partial output. Pipeline paused; check the model endpoint, then "
+                "re-assign to AI to run this stage again.\n" + _full(text), meta=meta)
+            _set_outcome(ticket_id, owner, result="error", by="System",
+                         summary=f"{name} died on a transport error ({_one_line(died, 80)}) "
+                                 "— no verdict or output was inferred; pipeline paused.")
+            _update_state(ticket_id, owner, status="error", stage=None)
+            return
+        died_runs = 0
 
         # Stage succeeded — route by stage.
         if stage == "formulator":

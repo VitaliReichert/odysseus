@@ -3592,6 +3592,11 @@ def _detect_runaway_call(call_freq, threshold=15):
     return sig.split(":", 1)[0] if sig else None
 
 
+# Backoff before each transport retry (see the transport_retries doc below).
+# The last value repeats when transport_retries exceeds the schedule length.
+_TRANSPORT_RETRY_DELAYS = (5.0, 15.0, 45.0)
+
+
 async def stream_agent_loop(
     endpoint_url: str,
     model: str,
@@ -3626,6 +3631,7 @@ async def stream_agent_loop(
     _is_teacher_run: bool = False,
     history_session=None,
     defer_context_shaping: bool = False,
+    transport_retries: int = 0,
 ) -> AsyncGenerator[str, None]:
     """Streaming agent loop generator.
 
@@ -3644,6 +3650,15 @@ async def stream_agent_loop(
     waiting on stdin — silently freezes the whole run. On expiry the tool task
     is cancelled (which kills its subprocess) and the model gets a normal
     tool result saying so, then keeps going.
+
+    ``transport_retries`` (default 0 = off) is also for unattended callers: a
+    transient provider failure (unreachable host, 5xx, 429) that arrives BEFORE
+    the model produced anything in the current round is re-sent — the request
+    is identical, so nothing is lost — after a `_TRANSPORT_RETRY_DELAYS`
+    backoff, up to this many times per run. Interactive chat keeps the default:
+    there a human is watching and a fast visible error beats a silent wait.
+    Without this, a 30-second provider blip at round 34 of a review ended the
+    whole run mid-verification.
     """
 
     run_security = ToolRunSecurityContext(
@@ -4962,6 +4977,9 @@ async def stream_agent_loop(
         )
         _approved_result_injected = True
 
+    _transport_retries_left = max(0, int(transport_retries or 0))
+    _transport_retry_pending = False
+    _transport_retry_delay = 0.0
     for round_num in range(1, max_rounds + 1):
         _rounds_used = round_num
         round_response = ""
@@ -5187,6 +5205,29 @@ async def stream_agent_loop(
                     )
                 except Exception:
                     pass
+                # A transient failure BEFORE the model produced anything this
+                # round is retryable: the pending request is identical, so
+                # re-sending it after a backoff loses nothing. Once the round
+                # has content (text, reasoning, or a tool call), fall through
+                # to the terminal path — a blind resend would duplicate it.
+                if (
+                    _transport_retries_left > 0
+                    and (
+                        terminal_status is None
+                        or terminal_status in (408, 429)
+                        or terminal_status >= 500
+                    )
+                    and not round_response.strip()
+                    and not round_reasoning.strip()
+                    and not native_tool_calls
+                ):
+                    _transport_retries_left -= 1
+                    _used = max(0, int(transport_retries or 0)) - _transport_retries_left
+                    _transport_retry_delay = _TRANSPORT_RETRY_DELAYS[
+                        min(_used - 1, len(_TRANSPORT_RETRY_DELAYS) - 1)
+                    ]
+                    _transport_retry_pending = True
+                    break
                 terminal_error = {
                     "message": (
                         f"Model request failed (HTTP {terminal_status})"
@@ -5421,6 +5462,21 @@ async def stream_agent_loop(
                 # Forward error events to frontend as visible text
                 yield chunk
             # Intercept [DONE] — don't forward until all rounds finish
+
+        if _transport_retry_pending:
+            # The round produced nothing and the failure was transient — redo
+            # it. `messages` is untouched (nothing was appended for this
+            # round), so the next iteration re-sends the identical request.
+            _transport_retry_pending = False
+            logger.warning(
+                "[agent] transient stream failure at round %s before any output — retrying in %.0fs (%d transport retries left)",
+                round_num,
+                _transport_retry_delay,
+                _transport_retries_left,
+            )
+            yield f'data: {json.dumps({"type": "transport_retry", "round": round_num, "delay": _transport_retry_delay, "retries_left": _transport_retries_left})}\n\n'
+            await asyncio.sleep(_transport_retry_delay)
+            continue
 
         logger.info(
             "[agent-timing] round_stream_done round=%s elapsed=%.3fs text_chars=%s tool_calls=%s first_event=%s first_token=%s",

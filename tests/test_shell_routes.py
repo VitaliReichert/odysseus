@@ -24,10 +24,12 @@ from routes.shell_routes import (
     _package_status_note,
     _prepend_user_install_bins_to_path,
     _reject_cross_site,
+    _require_admin,
     _ssh_base_argv,
     _venv_activate_prefix,
     DOCKER_IN_CONTAINER_HINT,
 )
+from core.middleware import INTERNAL_TOOL_USER
 
 
 def test_shell_routes_import_without_posix_pty_modules(monkeypatch):
@@ -536,3 +538,65 @@ class TestRejectCrossSite:
 
     def test_missing_header_allowed(self):
         assert _reject_cross_site(self._req({})) is None
+
+
+class TestRequireAdmin:
+    """Pin _require_admin's auth-disabled and admin-gating semantics.
+
+    _require_admin only reads request.app.state.auth_manager (is_admin)
+    and request.state.current_user, so fake request objects with
+    SimpleNamespace suffice — same pattern as test_security_regressions.py.
+    """
+
+    @staticmethod
+    def _request(current_user, is_admin=False, auth_manager=None):
+        if auth_manager is None:
+            auth_manager = SimpleNamespace(is_admin=lambda u: is_admin)
+        app_state = SimpleNamespace(auth_manager=auth_manager)
+        return SimpleNamespace(
+            app=SimpleNamespace(state=app_state),
+            state=SimpleNamespace(current_user=current_user),
+        )
+
+    def test_allows_when_auth_explicitly_disabled_even_without_user(self, monkeypatch):
+        monkeypatch.setenv("AUTH_ENABLED", "false")
+        assert _require_admin(self._request(current_user=None)) is None
+
+    def test_rejects_anonymous_when_auth_enabled(self, monkeypatch):
+        monkeypatch.delenv("AUTH_ENABLED", raising=False)
+        from fastapi import HTTPException
+
+        with pytest.raises(HTTPException) as exc:
+            _require_admin(self._request(current_user=None))
+        assert exc.value.status_code == 403
+
+    def test_rejects_api_user_when_auth_enabled(self, monkeypatch):
+        monkeypatch.delenv("AUTH_ENABLED", raising=False)
+        from fastapi import HTTPException
+
+        with pytest.raises(HTTPException) as exc:
+            _require_admin(self._request(current_user="api"))
+        assert exc.value.status_code == 403
+
+    def test_rejects_non_admin_user_when_auth_enabled(self, monkeypatch):
+        monkeypatch.delenv("AUTH_ENABLED", raising=False)
+        from fastapi import HTTPException
+
+        with pytest.raises(HTTPException) as exc:
+            _require_admin(self._request(current_user="melanie", is_admin=False))
+        assert exc.value.status_code == 403
+
+    def test_allows_admin_user_when_auth_enabled(self, monkeypatch):
+        monkeypatch.delenv("AUTH_ENABLED", raising=False)
+        assert _require_admin(self._request(current_user="admin", is_admin=True)) is None
+
+    @pytest.mark.parametrize("auth_enabled", [True, False])
+    def test_allows_internal_tool_user_regardless_of_env(self, monkeypatch, auth_enabled):
+        if auth_enabled:
+            monkeypatch.delenv("AUTH_ENABLED", raising=False)
+        else:
+            monkeypatch.setenv("AUTH_ENABLED", "false")
+        assert (
+            _require_admin(self._request(current_user=INTERNAL_TOOL_USER, is_admin=False))
+            is None
+        )
